@@ -102,3 +102,13 @@ are propagated. Limit exhaustion is reported through `partial`, not fabricated t
 
 Future incompatible layouts need a different record or a new service version, not a reinterpretation of v1
 fields or existing commands.
+
+## Watch 3 Pro resource volumes
+
+On stock 1.0.1.77, `res_d` holds built-in faces, `font` holds text/emoji fonts, and `res_b` contains the GNSS patch and the 32M UI font. The default SDK font is opened from `/NAND:B/font32M.font` on WP3; other enumerated UI fonts remain under `/NAND:A/`. The app-facing LVGL font command, used by `stock::font` and `Batch::font`, resolves this path by model. The loader's Apps menu has its own font-loading path and already selects `/NAND:B/font32M.font` on WP3. Stock firmware UI loads its fonts separately, and canvas-only drawing does not use the LVGL font command. Other apps can therefore render normally even when an app's 32M font request fails. Font IDs and the LVGL wire format are unchanged; WP2 paths are unchanged.
+
+The verified physical WP3 layout has a 31 MiB `udisk` and a separate 109.5 MiB `res_f` FAT16 volume. Stock recording code uses `/NAND2:/recording/` and its `manage.info` index on `res_f`; this volume is mounted at `/NAND2:`. Storage service v1 still reports `/NAND:` only. It does not expose a second-volume free count or permit an app to treat `res_f` capacity as writable app space. Partition reservations remain separate from measured filesystem statistics. Physical-device dumps and collection validation were contributed by [ypx13](https://github.com/ypx13); private contents are not included in SDK examples or test fixtures.
+
+The earlier WP3 loader returned `-95` for the storage-inspection service. That rejection applies to inspection requests; it does not prevent apps that do not request the service from running.
+
+The WP3 backend uses the model's 268-byte `fs_dirent` buffer; WP2 retains 264 bytes. In stock WP3 `fs_readdir` at `0x10117080`, the name starts at byte 1, the type is byte 0, file size is stored at `+0x104`, and a separate word is stored at `+0x108`. The larger buffer does not move the file-size field. A host regression uses distinct size and extra-word values. The ACPT pointer and FAT operation table come from the selected model; existing CRC, pointer, mount-type and arithmetic checks remain required. The service wire format and SDK calls remain v1. Scan cancellation and app teardown close directory handles and free the scan buffer on both models.

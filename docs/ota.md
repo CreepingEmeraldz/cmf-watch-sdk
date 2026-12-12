@@ -70,9 +70,9 @@ Installed `fw-wp2.bin` (`VERSION_CODE=0x10002`) with the stock client of cmf-wat
 ## Release to FMC
 
 `.github/workflows/fmc-release.yml` (manual run): builds, tests and checks, then uploads a draft record to FMC
-(`scripts/publish-fmc draft`). A moderator account sees the draft on the site and flashes it from there. When the owner
+(`scripts/publish-fmc draft`). A moderator can review the draft and perform physical validation when needed. When the owner
 approves the `fmc-prod` environment, `promote` reads the image back from the draft, checks its sha256 against the
-draft job's, moves those exact bytes onto the live record and tags the commit (`stub-v<N>`, `loader-<date>-<sha7>`).
+draft job's, preserves the draft's `tested` level, moves those exact bytes onto the live record and tags the commit (`stub-v<N>`, `loader-<date>-<sha7>`).
 First release this way: `stub-v5` and `loader-2026-11-15-f52cca1`.
 
 The run's `model` input picks the watch: `wp2` (Watch Pro 2, the default), `wp3` (Watch 3 Pro 1.0.1.77) or `both`.
@@ -85,3 +85,7 @@ cmf-watch-utils commit that added it (the pinned one predates it). Watch 3 Pro t
 the live tag of the same model (`fw/wp3-stub` for the Watch 3 Pro firmware); the first Watch 3 Pro release has no such
 tag, so it needs the `notes` input. Both models' builds carry the
 `-fmc` About-page label.
+
+Promotion does not establish hardware validation. New drafts are labelled `emulator`;
+mark a draft `hardware` only after verifying those exact bytes on a physical watch.
+An emulator-only release retains its emulator label when promoted.

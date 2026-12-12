@@ -6,6 +6,8 @@ use crate::plat::{fs, stock}; use wp2_core::{layout, pkg, storage};
 use crate::plat::obj::TABLE_PTR;
 use crate::plat::obj::FAT_OPS;
 
+const DIRENT_BYTES: usize = if cfg!(feature = "wp3") { wp2_core::model::WP3.fs_dirent as usize } else { wp2_core::model::WP2.fs_dirent as usize };
+
 fn table() -> Result<&'static [u8], i32> {
     let p = unsafe { (TABLE_PTR as *const u32).read_volatile() } as usize;
     if !((0x1000_0000..=0x11ff_f000).contains(&p) || (0x3800_0000..=0x387f_f000).contains(&p)) {
@@ -33,7 +35,7 @@ fn mount() -> Result<u32, i32> {
 }
 fn size(mp: u32, path: &[u8]) -> Result<u32, i32> {
     // Production dirent, see stock::FS_STAT.
-    let mut entry = [0u32; 66];
+    let mut entry = [0u32; DIRENT_BYTES / 4];
     let stat: extern "C" fn(u32, *const u8, *mut u32) -> i32 =
         unsafe { transmute(stock::FS_STAT as usize) };
     let rc = stat(mp, path.as_ptr(), entry.as_mut_ptr());
@@ -43,7 +45,8 @@ fn size(mp: u32, path: &[u8]) -> Result<u32, i32> {
     if rc < 0 {
         return Err(rc);
     }
-    Ok(entry[65])
+    let raw = unsafe { core::slice::from_raw_parts(entry.as_ptr().cast::<u8>(), DIRENT_BYTES) };
+    storage::dirent_size(raw)
 }
 fn refresh() -> Result<[u32; 8], i32> {
     let mp = mount()?;
@@ -208,11 +211,11 @@ fn scan_step() -> Result<i32, i32> {
             DIR_OPEN = true;
         }
     }
-    let mut entry = [0u32; 66];
+    let mut entry = [0u32; DIRENT_BYTES / 4];
     let read: extern "C" fn(*mut u32, *mut u32) -> i32 =
         unsafe { transmute(stock::FS_READDIR as usize) };
     let rc = read(core::ptr::addr_of_mut!(DIR).cast(), entry.as_mut_ptr());
-    let raw = unsafe { core::slice::from_raw_parts(entry.as_ptr().cast::<u8>(), 264) };
+    let raw = unsafe { core::slice::from_raw_parts(entry.as_ptr().cast::<u8>(), DIRENT_BYTES) };
     if rc < 0 || raw[1] == 0 {
         close_dir();
         unsafe {
@@ -252,7 +255,7 @@ fn scan_step() -> Result<i32, i32> {
         } else if FILE_COUNT < FILE_MAX {
             buffer().files[FILE_COUNT] = FileInfo {
                 path,
-                size: entry[65],
+                size: storage::dirent_size(raw)?,
             };
             FILE_COUNT += 1;
         } else {
@@ -262,7 +265,7 @@ fn scan_step() -> Result<i32, i32> {
     Ok(status())
 }
 /// All handles belong to the running app. The UI thread calls this only after aborting that thread.
-pub fn stop() { #[cfg(feature = "wp3")] return;
+pub fn stop() {
     close_dir();
     unsafe {
         FILE_COUNT = 0;
@@ -275,7 +278,7 @@ pub fn stop() { #[cfg(feature = "wp3")] return;
 }
 
 /// The app block was range-checked by lv::submit. UI thread only; no caller pointers are stored.
-pub fn execute(buf: &mut [u8]) -> i32 { #[cfg(feature = "wp3")] return -95; // ENOTSUP: dirent 0x10C, partition table not checked: M3
+pub fn execute(buf: &mut [u8]) -> i32 {
     let Some((op, index)) = storage::request(buf) else {
         return -22;
     };

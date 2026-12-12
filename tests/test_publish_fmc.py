@@ -1,6 +1,10 @@
 """scripts/publish-fmc: the per-model record lookup and the release notes (no network)."""
 import importlib.machinery
 import importlib.util
+import contextlib
+import hashlib
+import io
+import tempfile
 import os
 from pathlib import Path
 import unittest
@@ -66,6 +70,40 @@ class ReleaseNotes(unittest.TestCase):
         self.assertEqual(fmc.tag_of({"kind": "loader", "version": "2026-11-29-abc1234"}, "wp3"),
                          "wp3-loader-2026-11-29-abc1234")
         self.assertEqual(fmc.PATHS["wp3"]["patched"][0], "fw/wp3-stub")
+
+
+class PromotionVerification(unittest.TestCase):
+    def promote(self, tested, checksum=None):
+        data = b"synthetic loader package"
+        rec = {"published": False, "kind": "loader", "version": "test", "stub": 0,
+               "description": "Synthetic release", "source": "https://example.invalid/sdk", "tested": tested}
+        calls = []
+        def call(method, path, token, fields=None, upload=None):
+            calls.append((method, fields))
+            return rec if path.endswith("/draft") else {"id": "live"}
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(fmc, "login", return_value="synthetic"), \
+             mock.patch.object(fmc, "call", side_effect=call), mock.patch.object(fmc, "file_of", return_value=data), \
+             mock.patch.object(fmc, "live_id", return_value="live"), contextlib.redirect_stdout(io.StringIO()):
+            fmc.promote("draft", checksum or hashlib.sha256(data).hexdigest(), out)
+            self.assertEqual((Path(out) / "loader.wp2app").read_bytes(), data)
+        return calls
+
+    def test_emulator_only_release_is_not_marked_hardware_tested(self):
+        fields = next(fields for method, fields in self.promote("emulator") if method == "PATCH")
+        self.assertEqual(fields["tested"], "emulator")
+
+    def test_explicit_hardware_verification_is_preserved(self):
+        fields = next(fields for method, fields in self.promote("hardware") if method == "PATCH")
+        self.assertEqual(fields["tested"], "hardware")
+
+    def test_unknown_verification_level_is_refused(self):
+        for tested in (None, "unknown"):
+            with self.subTest(tested=tested), self.assertRaisesRegex(SystemExit, "verification level"):
+                self.promote(tested)
+
+    def test_wrong_image_digest_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "not the one"):
+            self.promote("emulator", "0" * 64)
 
 
 if __name__ == "__main__":

@@ -39,10 +39,6 @@ const DIR_VER: u32 = 0x0C;
 use crate::plat::obj::TILE_DIR;
 use crate::plat::obj::Y1;
 use crate::plat::obj::Y2;
-const FONT_NAMES: [&[u8; 3]; lvcmd::FONT_FILES as usize] = [
-    b"18M", b"24L", b"24M", b"24R", b"28M", b"28R", b"30R", b"32M", b"32R", b"34R", b"36L", b"36M", b"36N", b"36R",
-    b"44L", b"48M",
-];
 
 // mailbox: one batch in flight, the app thread waits for it
 const IDLE: u8 = 0;
@@ -597,8 +593,7 @@ fn open_font(slot: usize, font: usize) -> Result<(), i32> {
         stock!(LVGL_BITMAP_FONT_CLOSE, fn(*mut u32))(f);
         s.fonts_open &= !(1 << slot);
     }
-    let mut path = *b"/NAND:A/fontXXX.font\0";
-    path[12..15].copy_from_slice(FONT_NAMES[font]);
+    let path = lvcmd::font_path(font as u8, cfg!(feature = "wp3")).ok_or(E_FONT)?;
     if stock!(LVGL_BITMAP_FONT_OPEN, fn(*mut u32, *const u8) -> i32)(f, path.as_ptr()) != 0 {
         s.fonts[slot] = unsafe { (LV_FONT_DEFAULT as *const [u32; 8]).read() };
         return Err(E_FONT);

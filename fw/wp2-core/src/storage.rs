@@ -127,3 +127,27 @@ mod tests {
         assert_eq!(partition_count(&b), Err(-5));
     }
 }
+
+pub fn dirent_size(raw: &[u8]) -> Result<u32, i32> {
+    if !matches!(raw.len(), 264 | 268) || raw[0] > 1 {
+        return Err(-5);
+    }
+    Ok(u32::from_le_bytes(raw[260..264].try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod dirent_tests {
+    use super::*;
+    #[test]
+    fn wp3_extra_word_does_not_change_file_size_offset() {
+        let mut wp3 = [0u8; 268];
+        wp3[1..6].copy_from_slice(b"A.PKG");
+        wp3[260..264].copy_from_slice(&84321u32.to_le_bytes());
+        wp3[264..268].copy_from_slice(&0xfedcba98u32.to_le_bytes());
+        assert_eq!(dirent_size(&wp3), Ok(84321));
+        assert_eq!(dirent_size(&wp3[..264]), Ok(84321));
+        assert_eq!(dirent_size(&wp3[..260]), Err(-5));
+        wp3[0] = 2;
+        assert_eq!(dirent_size(&wp3), Err(-5));
+    }
+}

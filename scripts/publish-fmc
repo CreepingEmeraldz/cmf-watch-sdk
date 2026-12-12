@@ -159,6 +159,7 @@ def promote(draft_id, sha256, out, model="wp2"):
     token = login()
     rec = call("GET", f"{RECORDS}/{draft_id}", token)
     need(not rec["published"] and rec["kind"] in KIND.values(), f"{draft_id} is not a draft")
+    need(rec.get("tested") in ("emulator", "hardware"), "draft verification level must be emulator or hardware")
     data = file_of(rec, token)
     need(hashlib.sha256(data).hexdigest() == sha256, "the draft's image is not the one the draft job uploaded")
     live = call("GET", f"{RECORDS}/{live_id(model, rec['kind'])}", token)
@@ -169,7 +170,7 @@ def promote(draft_id, sha256, out, model="wp2"):
     call("PATCH", f"{RECORDS}/{live['id']}", token, {
         "version": rec["version"], "stub": rec["stub"], "description": rec["description"],
         "changelog": json.dumps(rec.get("changelog") or live.get("changelog") or [], ensure_ascii=False),
-        "tested": "hardware", "source": rec["source"]}, (name, data))
+        "tested": rec["tested"], "source": rec["source"]}, (name, data))
     call("DELETE", f"{RECORDS}/{draft_id}", token)
     Path(out).mkdir(parents=True, exist_ok=True)
     (Path(out) / name).write_bytes(data)

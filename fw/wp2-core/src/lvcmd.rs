@@ -22,6 +22,21 @@ pub const FONT_FILES: u8 = 16;
 pub const MAX_TEXT: usize = 128;
 pub const MAX_OPTIONS: usize = 240;
 
+const FONT_NAMES: [&[u8; 3]; FONT_FILES as usize] = [
+    b"18M", b"24L", b"24M", b"24R", b"28M", b"28R", b"30R", b"32M", b"32R", b"34R", b"36L", b"36M", b"36N", b"36R",
+    b"44L", b"48M",
+];
+
+pub fn font_path(font: u8, wp3: bool) -> Option<[u8; 21]> {
+    let name = FONT_NAMES.get(font as usize)?;
+    let mut path = *b"/NAND:A/fontXXX.font\0";
+    path[12..15].copy_from_slice(*name);
+    if wp3 && *name == b"32M" {
+        path[6] = b'B';
+    }
+    Some(path)
+}
+
 const FREE: u8 = 0xFF;
 // HIDDEN 0, CLICKABLE 1, CHECKABLE 3, SCROLLABLE 4, SCROLL_ELASTIC 5, SCROLL_MOMENTUM 6
 const FLAG_MASK: u32 = 0x7B;
@@ -1392,5 +1407,24 @@ mod tests {
         assert_eq!(volume_knob(&mut c, 1, 10, 10), Some((MEDIA_VOLUME_UP, false)), "at the top: sent, no buzz");
         (0..6).for_each(|_| _ = volume_knob(&mut c, -1, 0, 10));
         assert_eq!(c, (0, 0));
+    }
+}
+
+#[cfg(test)]
+mod font_path_tests {
+    use super::*;
+    #[test]
+    fn stock_fonts_use_the_model_specific_resource_archive() {
+        for font in 0..FONT_FILES {
+            let wp2 = font_path(font, false).unwrap();
+            let wp3 = font_path(font, true).unwrap();
+            assert_eq!(wp2[6], b'A');
+            assert_eq!(&wp2[12..15], FONT_NAMES[font as usize]);
+            assert_eq!(wp3[6], if FONT_NAMES[font as usize] == b"32M" { b'B' } else { b'A' });
+            assert_eq!(&wp2[..6], &wp3[..6]);
+            assert_eq!(&wp2[7..], &wp3[7..]);
+        }
+        assert!(font_path(FONT_FILES, false).is_none());
+        assert!(font_path(255, true).is_none());
     }
 }

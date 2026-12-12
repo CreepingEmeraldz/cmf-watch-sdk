@@ -1,8 +1,8 @@
 # Release the patched firmware and/or the App Loader to FMC (https://fmc.freethinkel.dev).
-# draft: build, test, check, upload a new unpublished record (tested: emulator); the owner flashes from it.
+# draft: build, test, check, upload a new unpublished record (tested: emulator) for review.
 # promote (environment fmc-prod, owner's approval): the draft's bytes onto the live record, draft deleted, git tag.
 # The vendor-based firmware image never leaves FMC: no artifact, no release asset (AGENTS.md rule 2).
-# promote reads the image back from the draft and checks its sha256: exactly the bytes the owner flashed.
+# promote reads the image back, checks its sha256 and preserves the draft verification level.
 # model: Watch Pro 2 (wp2), Watch 3 Pro (wp3) or both; each model has its own FMC records (wp3: repository variables
 # FMC_LIVE_PATCHED_WP3 / FMC_LIVE_LOADER_WP3, see scripts/publish-fmc) and its own tags (wp3-stub-vN, wp3-loader-...).
 name: FMC release
