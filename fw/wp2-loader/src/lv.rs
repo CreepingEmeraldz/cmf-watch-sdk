@@ -245,6 +245,8 @@ pub fn tick() {
     } else if let Some(cmd) = lvcmd::file(buf) {
         // FILE as well; a read lands in the record (in the app block, checked in submit)
         crate::svc::file(cmd, (buf.as_ptr() as *mut u8, buf.len()))
+    } else if wp2_core::accent::request(buf).is_some() {
+        crate::accent::execute(unsafe { core::slice::from_raw_parts_mut(buf.as_ptr() as *mut u8, buf.len()) })
     } else {
         run(buf)
     };
@@ -507,6 +509,8 @@ fn exec(r: &Rec) -> Result<(), i32> {
             // before the first layout the coords are stale; LAYOUT_CHANGED shapes the children again
             shape_focus();
         }
+        // the ACCENT service runs it alone in a batch, on the UI tick, before LVGL
+        Rec::Accent => return Err(-22),
     }
     Ok(())
 }

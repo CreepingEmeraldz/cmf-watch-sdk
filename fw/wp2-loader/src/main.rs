@@ -12,6 +12,8 @@ mod app;
 #[cfg(target_os = "none")]
 mod display;
 #[cfg(target_os = "none")]
+mod accent;
+#[cfg(target_os = "none")]
 mod mic;
 #[cfg(target_os = "none")]
 mod audio;

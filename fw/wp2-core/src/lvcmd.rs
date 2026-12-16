@@ -136,6 +136,9 @@ pub enum Rec<'a> {
     /// Pixels in the app block as an `lv_img_dsc_t` source (`IMAGE_SRC`, opcode 0x19): `ptr` points at `w * hh`
     /// RGB565 pixels (`cf` 4) that must lie inside the running app's image (checked in `lv::submit`).
     Image { h: u16, ptr: u32, w: u16, hh: u16, cf: u8 },
+    /// ACCENT (opcode 0x1D, see `accent::request`): the watch-face configuration, the loader fills the record's
+    /// response space. Handle and payload are fixed by the service.
+    Accent,
 }
 
 /// Handle table: class per handle (`0xFF` = free; 0 is the root, class Obj) and the parent
@@ -292,6 +295,15 @@ fn decode<'a>(buf: &mut &'a [u8]) -> Result<Rec<'a>, Error> {
         0x12 => {
             need(1)?;
             Rec::LongMode { h, mode: p[0] }
+        }
+        0x1E => {
+            // the ACCENT service record: op and index, response space (accent::request checks the whole shape)
+            need(crate::accent::RESPONSE + 4)?;
+            let [op, i0, i1, 0, ..] = *p else { return Err(Error::Malformed) };
+            if op != crate::accent::OP_FACE || u16le(&[i0, i1]) != 0 {
+                return Err(Error::BadValue);
+            }
+            Rec::Accent
         }
         _ => return Err(Error::Malformed),
     })
@@ -474,6 +486,8 @@ fn check(t: &Table, fonts: &mut u8, r: &Rec) -> Result<(), Error> {
             // LV_LABEL_LONG_WRAP, DOT, SCROLL, SCROLL_CIRCULAR, CLIP
             bad(mode > 4)?;
         }
+        // the ACCENT service fills it on the UI tick; its shape is checked at decode
+        Rec::Accent => {}
     }
     Ok(())
 }

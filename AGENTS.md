@@ -31,6 +31,7 @@ docs/specs/   design documents
 docs/plans/   implementation plans
 docs/recon.md stock app.bin findings for the loader (from plan 1, task 1)
 docs/storage-inspection.md read-only storage/app-catalog service (Storage::open probes for it)
+docs/accent-color.md the active watch face's accent color (Accent::open; wire format, palette, agent notes)
 docs/bitmap-assets.md bitmap assets and phone-to-watch image streaming (wire format, limits, receiver)
 docs/emulator-windows.md Windows emulator setup and the scripts/emu-demo-windows.py driver
 src/wp2apps/  Python CLI: package, inspect and install apps

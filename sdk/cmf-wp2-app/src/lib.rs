@@ -4,6 +4,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 pub mod adpcm;
 pub mod display;
+pub mod accent;
 pub mod mic;
 pub mod lv;
 pub mod stock;
