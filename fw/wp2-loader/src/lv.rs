@@ -413,7 +413,9 @@ fn exec(r: &Rec) -> Result<(), i32> {
         Rec::AppIcon {h,slot,side} => crate::menu::lv::app_icon(o(h),slot,side)?,
         Rec::Image { h, ptr, w, hh, cf } => {
             // The app may have written its pixels since the package load: clean the cache so LVGL reads them.
-            crate::plat::load::sync_psram(ptr as *mut u8, u32::from(w) * u32::from(hh) * 2);
+            let bpp: u32 = if cf == 5 { 3 } else { 2 };
+            let bytes = u32::from(w) * u32::from(hh) * bpp;
+            crate::plat::load::sync_psram(ptr as *mut u8, bytes);
             // validate keeps at most MAX_IMAGES image objects, and DEL frees theirs: a slot is always there
             let Some(slot) = s.dsc.iter_mut().position(|d| d.0 == h).or_else(|| s.dsc.iter().position(|d| d.0 == 0))
             else {
@@ -422,7 +424,7 @@ fn exec(r: &Rec) -> Result<(), i32> {
             let (owner, d) = &mut s.dsc[slot];
             *owner = h;
             d.header = u32::from(cf) | u32::from(w) << 10 | u32::from(hh) << 21;
-            d.data_size = u32::from(w) * u32::from(hh) * 2;
+            d.data_size = bytes;
             d.data = ptr as *const u8;
             stock!(LV_IMG_SET_SRC, fn(Obj, *const ImgDsc))(o(h), d);
         }

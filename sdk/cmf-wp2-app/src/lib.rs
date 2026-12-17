@@ -200,6 +200,21 @@ impl Bitmap {
             && self.px.len() == usize::from(self.w) * usize::from(self.h)
     }
 }
+#[derive(Clone, Copy)]
+pub struct BitmapA {
+    pub w: u16,
+    pub h: u16,
+    pub px: &'static [u8],
+}
+
+impl BitmapA {
+    /// `false` when a side is outside 1..=466 or `px` does not hold exactly `w * h * 3` bytes
+    /// (RGB565 + A8, 3 bytes per pixel).
+    pub fn ok(&self) -> bool {
+        (1..=466).contains(&self.w) && (1..=466).contains(&self.h)
+            && self.px.len() == usize::from(self.w) * usize::from(self.h) * 3
+    }
+}
 
 impl Api {
     pub fn rect(&self, x: i16, y: i16, w: u16, h: u16, rgb565: u16) {
