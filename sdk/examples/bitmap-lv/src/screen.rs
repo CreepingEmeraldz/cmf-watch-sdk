@@ -7,7 +7,7 @@ use cmf_wp2_app::stock;
 
 cmf_wp2_app::bitmaps!();
 
-use bitmaps::ORB;
+use bitmaps::alpha::ORB;
 
 /// The page, title and the image object.
 pub fn build(b: &mut Batch) -> Result<(Obj, Obj), LvError> {

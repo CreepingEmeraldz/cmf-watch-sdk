@@ -42,10 +42,7 @@ never make the loader render memory outside the running app (the batch buffer it
 `cargo build` and `cargo test` work on a fresh clone; regeneration is idempotent (unchanged content keeps the
 file's mtime). `Bitmap::ok()` is false when a generated array does not match its dimensions.
 
-At build time, alpha is flattened onto black and colours are dithered to RGB565 with the same 4x4 ordered dither as
-the app icon (`wp2apps.bitmaps`) **when the PNG has no transparency**. A PNG with any transparent pixel instead becomes
-a `BitmapA` (RGB565 + A8, 3 bytes per pixel, cf 5) and is drawn by LVGL with `Batch::set_image_alpha`, so its
-background stays transparent. Canvas `Api::pixels` is still opaque (RGB565): use LVGL images for transparency.
+At build time, the legacy `bitmaps::NAME` export always flattens alpha onto black and dithers to RGB565 with the same 4x4 ordered dither as the app icon. A PNG with transparent pixels additionally exports `bitmaps::alpha::NAME` as a `BitmapA` (RGB565 + A8, 3 bytes per pixel, cf 5), drawn by LVGL with `Batch::set_image_alpha`. Existing `Bitmap` consumers and canvas `Api::pixels` keep their opaque format. Only the explicitly used variant is linked into the app.
 
 ## Limits
 
@@ -216,3 +213,7 @@ fixtures, then `scripts/emu-demo-windows.py` to boot the patched NOR, install `l
 `stream` mode launches `bitmap-stream` and sends `ring.png` through the PC sender with
 `--channel-key` over the emulator's H4 link — the same frames the Android companion sends over
 BLE.
+
+### Source compatibility
+
+`bitmaps::NAME` always remains the legacy RGB565 `Bitmap`, with transparency flattened onto black. Transparent PNGs additionally export `bitmaps::alpha::NAME` as `BitmapA` for `Batch::set_image_alpha`. Opt into that namespace explicitly when the loader supports alpha assets. Unused variants are removed by the linker; existing apps keep their source types and loader requirements.
