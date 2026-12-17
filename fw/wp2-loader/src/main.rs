@@ -49,7 +49,7 @@ mod view {
     use core::ffi::c_void;
     use core::ptr::addr_of_mut;
     use core::sync::atomic::Ordering;
-    use crate::plat::map_key; use wp2_core::events::{escape_due, Event, BUTTON, CROWN, TOUCH_DOWN, TOUCH_UP};
+    use crate::plat::map_key; use wp2_core::events::{escape_due, Event, BUTTON, CROWN, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
     use wp2_core::pkg::{F_PAGE, F_WIDGET};
     use crate::plat::stock::KEY_BACK;
 
@@ -245,12 +245,30 @@ mod view {
             }
             return;
         }
-        if code != ui::PRESSED && code != ui::RELEASED {
+        if code != ui::PRESSED && code != ui::RELEASED && code != ui::PRESSING {
             return;
         }
         let (x, y) = ui::touch_point(e);
-        let kind = if code == ui::PRESSED { TOUCH_DOWN } else { TOUCH_UP };
         let c = |v: i32| v.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+        let at = (c(x) as u16 as u32) << 16 | c(y) as u16 as u32;
+        if code == ui::PRESSING {
+            // only an app that asked, only when the finger moved; one queued at most (its point read at pop:
+            // app.rs next_event), so a slow app gets the latest point and the queue keeps room for the lift
+            if !app::MOVES.load(Ordering::Acquire) || app::MOVE_AT.swap(at, Ordering::AcqRel) == at {
+                return;
+            }
+            let queued = app::MOVE.compare_exchange(app::MOVE_NONE, app::MOVE_QUEUED, Ordering::AcqRel, Ordering::Acquire);
+            if queued.is_ok() && !to_app(Event { kind: TOUCH_MOVE, ..Event::default() }) {
+                app::MOVE.store(app::MOVE_NONE, Ordering::Release);
+            }
+            return;
+        }
+        if code == ui::RELEASED {
+            // a move still queued is this drag's: TOUCH_UP has its last point, and MOVE_AT is the next touch's soon
+            let _ = app::MOVE.compare_exchange(app::MOVE_QUEUED, app::MOVE_ENDED, Ordering::AcqRel, Ordering::Acquire);
+        }
+        app::MOVE_AT.store(at, Ordering::Release);
+        let kind = if code == ui::PRESSED { TOUCH_DOWN } else { TOUCH_UP };
         to_app(Event { kind, x: c(x), y: c(y), ..Event::default() });
     }
 

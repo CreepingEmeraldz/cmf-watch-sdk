@@ -597,3 +597,37 @@ service's `0x1D`). SDK: `cmf_wp2_app::accent::Accent`. Full description (what th
 format, the palette and how agents should use it): [accent-color.md](accent-color.md). An older loader
 answers `-22`; the Watch 3 Pro loader `-95`.
 
+## Hiding the status bar (next loader, no ABI bump)
+
+A screen that needs the top of the panel (the rotary keyboard's top letter sits under the clock) hides the bar and
+shows it again: `Api::status_bar(on: bool) -> i32`, `0`, or `-22` on an older loader (op 0x1F unknown there:
+`Malformed`). A STATUS record alone in an `lv_submit` batch, like SENSOR:
+
+```text
+[0x1F, 1, 0, 0, on u8]   on: 0 hidden, 1 shown
+```
+
+The call only records the wish (`status::SHOWN`); the UI thread hides or shows the label and the bars on its next
+tick, so a canvas app needs no LVGL. Every launch starts with the bar shown (`app::launch`).
+
+## Touch moves (next loader, no ABI bump)
+
+TOUCH_DOWN and TOUCH_UP alone make a drag a jump at the lift. An app that drags something under the finger (a map)
+asks for the points between: `Api::touch_moves(on: bool) -> i32`, `0`, or `-22` on an older loader (op 0x20 unknown
+there: `Malformed`). A MOVES record alone in an `lv_submit` batch:
+
+```text
+[0x20, 1, 0, 0, on u8]   on: 0 off (every launch), 1 TOUCH_MOVE while a finger is down
+```
+
+The loader takes LVGL's PRESSING on the image and the root: a new point is kept (`app::MOVE_AT`) and one
+`TOUCH_MOVE` (kind 12) is queued unless one already waits; `next_event` fills in the latest point when the app reads
+it. So a frame that takes long skips the points between instead of lagging behind the finger, and the 16-slot queue
+always has room for the TOUCH_UP. TOUCH_DOWN and TOUCH_UP set the point too, and a move still queued at the lift is skipped (TOUCH_UP has the last
+point), so a move never reports another touch's point.
+
+## The back swipe off (SDK only)
+
+`BUTTON`'s `x` tells the crown press (0) from the right swipe (`FROM_SWIPE`, 1). An app that owns back can call
+`Api::swipe_back(false)`: `Api::event` then drops the swipe's BUTTON, and only the crown press is back. The loader
+still sees the swipe's BUTTON read (CONSUMED), so a hung app is still stopped by it (`escape_due`).

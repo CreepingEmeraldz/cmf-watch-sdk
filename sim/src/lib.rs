@@ -39,7 +39,7 @@ pub const USAGE: &str = "usage: scripts/sim <app> [options]
   --realtime            headless on the wall clock
   --do 'CMDS'           script, commands separated by ';'
   --script FILE         script, one command per line ('-' = stdin):
-                          t X Y [MS] | down X Y | up X Y | c N | b | p | m TEXT | mx HEX | wait MS | shot NAME
+                          t X Y [MS] | down X Y | move X Y | up X Y | c N | b | p | m TEXT | mx HEX | wait MS | shot NAME
   --until MS            end the run at MS (headless default: last scripted input + 2000)
   --frames DIR          PNGs: shot/at frames, last.png at the end
   --at MS,MS,...        also shoot at these times
@@ -366,6 +366,7 @@ impl State {
         match a {
             Action::Down(x, y) => self.input(ev(TOUCH_DOWN, x, y, 0)),
             Action::Up(x, y) => self.input(ev(TOUCH_UP, x, y, 0)),
+            Action::Move(x, y) => self.input(ev(wp2_core::events::TOUCH_MOVE, x, y, 0)),
             Action::Crown(n) => {
                 for _ in 0..n.unsigned_abs() {
                     self.input(ev(CROWN, 0, 0, n.signum()));

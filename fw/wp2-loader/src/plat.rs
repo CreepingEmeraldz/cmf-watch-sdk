@@ -286,14 +286,16 @@ mod wp3 {
     /// As wp2_core::events::map_key with this model's codes: knob 0x1E clockwise (next), 0x1F anticlockwise.
     pub fn map_key(value: u32) -> Option<Event> {
         use wp2_core::events::{BUTTON, CROWN};
-        let (kind, delta) = match value {
-            v if v == req(M.key_crown_cw) => (CROWN, 1),
-            v if v == req(M.key_crown_ccw) => (CROWN, -1),
-            v if v == req(M.key_crown_press) => (BUTTON, 0),
-            v if v & 0xFFFF == req(M.key_back) => (BUTTON, 0),
+        use wp2_core::events::FROM_SWIPE;
+        let (kind, x, delta) = match value {
+            v if v == req(M.key_crown_cw) => (CROWN, 0, 1),
+            v if v == req(M.key_crown_ccw) => (CROWN, 0, -1),
+            v if v == req(M.key_crown_press) => (BUTTON, 0, 0),
+            // as on the Watch Pro 2 (events::map_key): the back swipe's BUTTON says so, for Api::swipe_back
+            v if v & 0xFFFF == req(M.key_back) => (BUTTON, FROM_SWIPE, 0),
             _ => return None,
         };
-        Some(Event { kind, delta, ..Event::default() })
+        Some(Event { kind, x, delta, ..Event::default() })
     }
 
     /// As wp2_core::events::popup_covers with this model's AOD msgbox id.

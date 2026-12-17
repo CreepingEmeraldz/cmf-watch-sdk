@@ -1,8 +1,8 @@
 use crate::{gps, hr, lv, media, motor, svc, ui};
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use wp2_core::gfx;
-use crate::plat::popup_covers; use wp2_core::events::{Api, Event, Queue, BUTTON, PAUSE, RESUME};
+use crate::plat::popup_covers; use wp2_core::events::{Api, Event, Queue, BUTTON, PAUSE, RESUME, TOUCH_MOVE};
 use crate::plat::heap::{self, RES};
 use crate::plat::stub_ram;
 use crate::plat::load;
@@ -35,6 +35,14 @@ pub static OWN_BACK: AtomicBool = AtomicBool::new(false);
 pub static CONSUMED: AtomicBool = AtomicBool::new(false);
 // millis() of the app's last next_event call: a busy app with own_back is not hung (events::escape_due)
 pub static POLLED_AT: AtomicU32 = AtomicU32::new(0);
+/// The app asked for TOUCH_MOVE (MOVES record); the queued one (MOVE_*); the finger's latest point (x << 16 | y as u16)
+pub static MOVES: AtomicBool = AtomicBool::new(false);
+pub static MOVE: AtomicU8 = AtomicU8::new(MOVE_NONE);
+/// none queued; one queued; one queued before a lift (its drag is over: skipped, TOUCH_UP has the last point)
+pub const MOVE_NONE: u8 = 0;
+pub const MOVE_QUEUED: u8 = 1;
+pub const MOVE_ENDED: u8 = 2;
+pub static MOVE_AT: AtomicU32 = AtomicU32::new(0);
 
 static API: Api = Api {
     abi: 1,
@@ -84,6 +92,8 @@ pub fn launch(slot: u8) -> Result<(), i32> {
     POLLED_AT.store(millis(), Ordering::Relaxed);
     motor::reset();
     QUEUE.clear();
+    crate::status::SHOWN.store(true, Ordering::Relaxed);
+    (MOVES.store(false, Ordering::Relaxed), MOVE.store(MOVE_NONE, Ordering::Relaxed));
     // the slot's named files are this app's (another app's that were there go)
     crate::owner::adopt(slot, &h.name);
     svc::start(slot, h.abi_minor);
@@ -168,6 +178,8 @@ fn update_pause_events(paused: bool) {
         // no motor::off() here: the popup may already buzz the motor itself (charge popup: 300 ms);
         // the watchdog right after this cuts the motor only if the app left it on
         QUEUE.clear();
+        // a TOUCH_MOVE the clear dropped: the next move may queue again
+        MOVE.store(MOVE_NONE, Ordering::Release);
         QUEUE.push(Event { kind: PAUSE, ..Event::default() });
     } else {
         let resume = Event { kind: RESUME, ..Event::default() };
@@ -256,9 +268,17 @@ extern "C" fn next_event(ev: *mut Event, timeout_ms: u32) -> bool {
             }
             return true;
         }
-        if let Some(e) = QUEUE.pop() {
+        if let Some(mut e) = QUEUE.pop() {
             if e.kind == BUTTON {
                 CONSUMED.store(true, Ordering::Release);
+            }
+            if e.kind == TOUCH_MOVE {
+                // the next move may queue again; one from before a lift is skipped: MOVE_AT may be the next touch's
+                if MOVE.swap(MOVE_NONE, Ordering::AcqRel) == MOVE_ENDED {
+                    continue;
+                }
+                let at = MOVE_AT.load(Ordering::Acquire);
+                (e.x, e.y) = ((at >> 16) as i16, at as i16);
             }
             if !ev.is_null() {
                 unsafe { ev.write(e) };

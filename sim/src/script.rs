@@ -4,6 +4,8 @@
 pub enum Action {
     Down(i16, i16),
     Up(i16, i16),
+    /// a finger moved while down (TOUCH_MOVE, as the loader sends an app that asked for moves)
+    Move(i16, i16),
     Crown(i16),
     Button,
     Pause,
@@ -15,7 +17,7 @@ pub enum Action {
 
 const TAP_MS: u32 = 80;
 
-/// `t X Y [MS]` touch down, up MS later (80) | `down X Y` | `up X Y` | `c N` N crown detents, sign = direction |
+/// `t X Y [MS]` touch down, up MS later (80) | `down X Y` | `move X Y` | `up X Y` | `c N` N crown detents, sign = direction |
 /// `b` button | `p` pause/resume toggle | `m TEXT` host message | `mx HEX` binary message | `wait MS` | `shot NAME` |
 /// `gps LAT LON [ALT_M [FIX [SATS]]]` the GPS receiver's position from now (fix 1, 8 satellites; `gps none`: no fix).
 /// Returns the timeline sorted by time; commands after a `t` do not wait for its release.
@@ -40,9 +42,13 @@ pub fn parse(src: &str) -> Result<Vec<(u32, Action)>, String> {
                 out.push((at, Action::Down(x, y)));
                 out.push((at + ms, Action::Up(x, y)));
             }
-            "down" | "up" => {
+            "down" | "up" | "move" => {
                 let (x, y) = xy()?;
-                out.push((at, if cmd == "up" { Action::Up(x, y) } else { Action::Down(x, y) }));
+                out.push((at, match cmd {
+                    "up" => Action::Up(x, y),
+                    "move" => Action::Move(x, y),
+                    _ => Action::Down(x, y),
+                }));
             }
             "c" => out.push((at, Action::Crown(n(0)? as i16))),
             "b" => out.push((at, Action::Button)),

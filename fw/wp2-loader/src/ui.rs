@@ -12,6 +12,7 @@ const CF_TRUE_COLOR: u32 = 4;
 const FLAG_HIDDEN: u32 = 1;
 const FLAG_CLICKABLE: u32 = 2;
 pub const PRESSED: u32 = 1;
+pub const PRESSING: u32 = 2;
 pub const RELEASED: u32 = 8;
 // vendor event: param points to the i32 crown step
 pub const KNOB: u32 = 0x2D;
@@ -104,7 +105,7 @@ pub fn layout(data: *mut c_void, input: Cb, tick: Cb) -> Obj {
     stock!(LV_IMG_SET_SRC, fn(Obj, *const ImgDsc))(u.img, &u.dsc[0]);
     stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(u.img, FLAG_CLICKABLE | FLAG_HIDDEN);
     // a KNOB filter also registers the image as the display's knob object (crown events), docs/recon.md
-    for filter in [PRESSED, RELEASED, KNOB] {
+    for filter in [PRESSED, PRESSING, RELEASED, KNOB] {
         stock!(LV_OBJ_ADD_EVENT_CB, fn(Obj, Cb, u32, *mut c_void) -> *mut c_void)(u.img, input, filter, null_mut());
     }
     // 10 ms: at 20 ms, 4-10 % of agent-glow's presents (33 ms frames) were merged into the next flush

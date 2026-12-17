@@ -21,6 +21,9 @@ pub const HEART: u8 = 9;
 pub const MEDIA: u8 = 10;
 // loader of 2026-11-19, no ABI bump (docs/abi-1.4.md, "GPS"): x = fix quality (0 = none), y = satellites
 pub const GPS: u8 = 11;
+// loader of 2026-11-28, no ABI bump (docs/abi-1.4.md, "Touch moves"): the finger at x, y while it is down, for an
+// app that asked (MOVES record); at most one queued, its point the latest when the app reads it
+pub const TOUCH_MOVE: u8 = 12;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Debug)]

@@ -172,6 +172,16 @@ pub extern "C" fn submit(buf: *const u8, len: usize) -> i32 {
     if !lvcmd::image_src_in(sl, block as u32, size as u32) {
         return E_ARG;
     }
+    // STATUS: the bar's objects are the UI thread's; it reads the wish on its tick (status.rs)
+    if let Some(on) = lvcmd::status_bar(sl) {
+        crate::status::SHOWN.store(on, Ordering::Release);
+        return 0;
+    }
+    // MOVES: TOUCH_MOVE while a finger is down (main.rs input_cb)
+    if let Some(on) = lvcmd::touch_moves(sl) {
+        crate::app::MOVES.store(on, Ordering::Release);
+        return 0;
+    }
     // SENSOR (heart rate, GPS) needs no LVGL: a canvas app sends it too, and it must not make the root
     if let Some((sensor, on)) = lvcmd::sensor(sl) {
         if sensor == wp2_core::gps::SENSOR_GPS {
@@ -287,7 +297,7 @@ fn make_root() {
     style(root, LV_STYLE_BG_OPA, 0xFF, 0);
     stock!(LV_OBJ_CLEAR_FLAG, fn(Obj, u32))(root, FLAG_SCROLLABLE);
     stock!(LV_OBJ_ADD_FLAG, fn(Obj, u32))(root, FLAG_CLICKABLE);
-    for filter in [ui::PRESSED, ui::RELEASED, ui::KNOB] {
+    for filter in [ui::PRESSED, ui::PRESSING, ui::RELEASED, ui::KNOB] {
         add_cb(root, ui::input(), filter, 0);
     }
     st().objs[0] = root;
