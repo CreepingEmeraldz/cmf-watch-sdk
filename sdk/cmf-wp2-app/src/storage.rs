@@ -8,6 +8,21 @@ pub const PATH_BYTES: usize = 96;
 static BUSY: AtomicBool = AtomicBool::new(false);
 static mut REQUEST: [u8; 132] = [0; 132];
 
+/// Capacity of a mounted, model-verified writable volume. Values exclude filesystem metadata.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub mount: [u8; 16],
+    pub total: u32,
+    pub free: u32,
+    pub allocation_unit: u32,
+}
+impl Volume {
+    pub fn path(&self) -> &str {
+        let n = self.mount.iter().position(|&b| b == 0).unwrap_or(16);
+        core::str::from_utf8(&self.mount[..n]).unwrap_or("")
+    }
+}
+
 pub struct Storage<'a>(&'a Api);
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Capabilities {
@@ -134,6 +149,32 @@ impl<'a> Storage<'a> {
             path_bytes: u16_at(&b, 8),
             icon_sizes: b[10],
         })
+    }
+    /// Query a partition from `partition()`. Older loaders return `UNSUPPORTED`.
+    /// Does not mount, format, enumerate, or read the contents of that volume.
+    pub fn volume(&self, partition: u8) -> Result<Volume, i32> {
+        let b = self
+            .call(9, partition as u16)
+            .map_err(|e| if e == -22 { UNSUPPORTED } else { e })?;
+        let mut mount = [0; 16];
+        mount.copy_from_slice(&b[..16]);
+        let volume = Volume {
+            mount,
+            total: u32_at(&b, 16),
+            free: u32_at(&b, 20),
+            allocation_unit: u32_at(&b, 24),
+        };
+        if volume.total == 0
+            || volume.free > volume.total
+            || !volume.allocation_unit.is_power_of_two()
+            || volume.total % volume.allocation_unit != 0
+            || volume.free % volume.allocation_unit != 0
+            || !volume.mount.contains(&0)
+            || !matches!(volume.path(), "/NAND:" | "/NAND2:")
+        {
+            return Err(-5);
+        }
+        Ok(volume)
     }
     pub fn partition_count(&self) -> Result<u8, i32> {
         Ok(self.call(2, 0)?[0])
@@ -396,6 +437,22 @@ mod tests {
                 put(out, 0, u32::MAX);
                 out[4..14].copy_from_slice(b"/NAND:/a.x");
             }
+            9 => {
+                out[..7].copy_from_slice(b"/NAND2:");
+                put(out, 16, 100 * 1048576);
+                put(out, 20, 75 * 1048576);
+                put(out, 24, 2048);
+                match index {
+                    30 => put(out, 20, u32::MAX),
+                    31 => put(out, 24, 0),
+                    32 => put(out, 24, 3),
+                    33 => put(out, 16, 0),
+                    34 => out[..16].fill(b'x'),
+                    35 => out[..7].copy_from_slice(b"/OTHER:"),
+                    36 => put(out, 20, 1),
+                    _ => {}
+                }
+            }
             _ => {}
         }
         0
@@ -409,6 +466,14 @@ mod tests {
         MODE.store(0, Ordering::Relaxed);
         let s = Storage::open(api).unwrap();
         assert_eq!(s.capabilities().unwrap().app_slots, 16);
+        let volume = s.volume(8).unwrap();
+        assert_eq!((volume.path(), volume.total, volume.free), ("/NAND2:", 100 * 1048576, 75 * 1048576));
+        for index in 30..=36 { assert_eq!(s.volume(index), Err(-5), "malformed volume {index}"); }
+        MODE.store(-22, Ordering::Relaxed);
+        assert_eq!(s.volume(8), Err(UNSUPPORTED));
+        MODE.store(-5, Ordering::Relaxed);
+        assert_eq!(s.volume(8), Err(-5));
+        MODE.store(0, Ordering::Relaxed);
         let f = s.filesystem().unwrap();
         assert_eq!(
             (f.total, f.free, f.installed_apps),

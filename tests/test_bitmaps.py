@@ -73,6 +73,21 @@ class BitmapsTest(unittest.TestCase):
             bitmaps.generate(crate)
             self.assertEqual(out.stat().st_mtime_ns, before)
 
+    def test_transparent_png_keeps_legacy_export_and_adds_alpha_variant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            crate = Path(tmp)
+            (crate / "bitmaps").mkdir()
+            rgba = bytes([255, 0, 0, 128])
+            (crate / "bitmaps/dot.png").write_bytes(png(1, 1, 6, rgba))
+            out, _ = bitmaps.generate(crate)
+            text = out.read_text(encoding="utf-8")
+            self.assertIn("pub static DOT: Bitmap =", text)
+            self.assertIn(bitmaps._pixels(bitmaps.rgb565(1, 1, rgba)), text)
+            self.assertIn("pub mod alpha {", text)
+            self.assertIn("pub static DOT: BitmapA =", text)
+            self.assertIn(bitmaps._bytes(bitmaps.rgb565a(1, 1, rgba)), text)
+            self.assertLess(text.index("DOT: Bitmap ="), text.index("pub mod alpha"))
+
     def test_generate_without_a_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             crate = Path(tmp)

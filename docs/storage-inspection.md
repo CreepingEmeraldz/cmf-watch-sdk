@@ -2,8 +2,8 @@
 
 `cmf_wp2_app::storage::Storage` reports writable capacity, partition reservations, installed apps and a
 bounded file listing. It is available to any app, including canvas apps; it does not require a Storage app or
-create an LVGL root. The backend currently targets JX402 firmware 1.0.0.73. It does not establish Watch 3 Pro
-support.
+create an LVGL root. The backend targets Watch Pro 2 firmware 1.0.0.73 and Watch 3 Pro firmware
+1.0.1.77 using model-specific filesystem entry points and dirent sizes.
 
 This is an additive loader service. The `Api` table, ABI major/minor, `.wp2app` format, existing LVGL records,
 slot paths, menu ordering, widget/PUSH behavior and stock OTA sequence are unchanged. Existing binaries do not
@@ -87,6 +87,7 @@ unless stated otherwise.
 | 6: step scan | 0 | collected count `u16` @0; complete, partial `u8` @2,3; filesystem error `i32` @4 |
 | 7: cancel scan | 0 | none; invalidates collected file indices |
 | 8: file | collected file index | logical size `u32` @0; NUL-terminated path `[u8;96]` @4 |
+| 9: mounted volume (optional) | partition index | NUL-terminated mount `[u8;16]` @0; total `u32` @16; free `u32` @20; allocation unit `u32` @24 |
 
 Filesystem package/data/widget counters cover `.pkg`, `.dat` and `.wgt`; `.psh` and temporary files remain
 part of overall used space and are visible to the file scan. They are not hidden free space. App-specific
@@ -112,3 +113,14 @@ The verified physical WP3 layout has a 31 MiB `udisk` and a separate 109.5 MiB `
 The earlier WP3 loader returned `-95` for the storage-inspection service. That rejection applies to inspection requests; it does not prevent apps that do not request the service from running.
 
 The WP3 backend uses the model's 268-byte `fs_dirent` buffer; WP2 retains 264 bytes. In stock WP3 `fs_readdir` at `0x10117080`, the name starts at byte 1, the type is byte 0, file size is stored at `+0x104`, and a separate word is stored at `+0x108`. The larger buffer does not move the file-size field. A host regression uses distinct size and extra-word values. The ACPT pointer and FAT operation table come from the selected model; existing CRC, pointer, mount-type and arithmetic checks remain required. The service wire format and SDK calls remain v1. Scan cancellation and app teardown close directory handles and free the scan buffer on both models.
+
+
+## Mounted volume usage
+
+`Storage::volume(partition_index)` queries an existing FAT volume through the stock filesystem. The index is the same as `Storage::partition`, not a drive number. The loader maps only verified NAND file IDs to their stock mount paths. The app volume (file ID 40) maps to `/NAND:` on both models. WP3 recording storage (file ID 15) maps to `/NAND2:`. Other partitions return `UNSUPPORTED`; invalid table indices return an error.
+
+This adds operation 9 without changing the Api table or storage service version. Existing applications and operations 0–8 keep their wire format. On older loaders the SDK maps an unsupported operation to `UNSUPPORTED`. Probe the method and keep reservation-only information as a fallback. No stub or firmware update is required. The updated loader is required for this optional method.
+
+Operation 9 uses the partition index and returns a NUL-terminated mount path `[u8;16]` at response offset 0, usable bytes `u32` at 16, free bytes `u32` at 20 and allocation-unit bytes `u32` at 24. The loader rejects a filesystem total larger than the selected partition reservation. The SDK validates the path, bounds and allocation alignment. Used bytes are usable minus free. These filesystem values exclude space reserved for filesystem metadata and are not the raw partition capacity.
+
+Queries run on the UI service and do not open directories, format storage, change mount state or inspect recording filenames. Call on launch or refresh, not on every frame. A missing mount or filesystem error is reported to the caller. Keep recording free space separate from writable app space; neither an unmapped partition nor the NAND management reserve is usable app capacity.
