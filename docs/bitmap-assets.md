@@ -43,8 +43,9 @@ never make the loader render memory outside the running app (the batch buffer it
 file's mtime). `Bitmap::ok()` is false when a generated array does not match its dimensions.
 
 At build time, alpha is flattened onto black and colours are dithered to RGB565 with the same 4x4 ordered dither as
-the app icon (`wp2apps.bitmaps`). There is no alpha channel in v1: transparent PNG areas become black, so put
-bitmaps on black screens (or draw a background behind them).
+the app icon (`wp2apps.bitmaps`) **when the PNG has no transparency**. A PNG with any transparent pixel instead becomes
+a `BitmapA` (RGB565 + A8, 3 bytes per pixel, cf 5) and is drawn by LVGL with `Batch::set_image_alpha`, so its
+background stays transparent. Canvas `Api::pixels` is still opaque (RGB565): use LVGL images for transparency.
 
 ## Limits
 

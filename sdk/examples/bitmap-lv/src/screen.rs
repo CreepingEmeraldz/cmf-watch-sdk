@@ -15,7 +15,7 @@ pub fn build(b: &mut Batch) -> Result<(Obj, Obj), LvError> {
     let (page, _bar) = stock::page(b)?;
     stock::title(b, page, "Bitmap")?;
     let img = b.image(page)?;
-    b.set_image(img, ORB.px, ORB.w, ORB.h)?;
+    b.set_image_alpha(img, ORB.px, ORB.w, ORB.h)?;
     b.align(img, Align::Center, 0, 40)?;
     Ok((page, img))
 }

@@ -479,7 +479,7 @@ fn check(t: &Table, fonts: &mut u8, r: &Rec) -> Result<(), Error> {
         }
         Rec::Image { h, w, hh, cf, .. } => {
             want(t, h, &[Class::Image])?;
-            bad(!(1..=466).contains(&w) || !(1..=466).contains(&hh) || cf != 4)?;
+            bad(!(1..=466).contains(&w) || !(1..=466).contains(&hh) || !(cf == 4 || cf == 5))?;
         }
         Rec::LongMode { h, mode } => {
             want(t, h, &[Class::Label])?;
@@ -620,11 +620,12 @@ pub fn blit(buf: &[u8]) -> Option<(u32, i16, i16, u16, u16)> {
 /// `true`: the batch validator rejects the batch before any record runs.
 pub fn image_src_in(buf: &[u8], block: u32, size: u32) -> bool {
     for r in records(buf) {
-        // cf is 4 (RGB565) only: `check` refuses the rest, so 2 bytes per pixel
-        let Ok(Rec::Image { ptr, w, hh, .. }) = r else { continue };
-        let (start, end) = (u64::from(ptr), u64::from(ptr) + u64::from(w) * u64::from(hh) * 2);
+        // cf 4 = RGB565 (2 B/px), cf 5 = RGB565 + A8 (3 B/px); both are the only allowed formats
+        let Ok(Rec::Image { ptr, w, hh, cf, .. }) = r else { continue };
+        let bpp: u64 = if cf == 5 { 3 } else { 2 };
+        let (start, end) = (u64::from(ptr), u64::from(ptr) + u64::from(w) * u64::from(hh) * bpp);
         let (lo, hi) = (u64::from(block), u64::from(block) + u64::from(size));
-        if ptr & 1 != 0 || start < lo || end > hi {
+        if (cf == 4 && ptr & 1 != 0) || start < lo || end > hi {
             return false;
         }
     }
@@ -973,7 +974,7 @@ mod tests {
         assert_eq!(check(&image(64, 32, 4)), Ok(()));
         assert_eq!(check(&image(0, 32, 4)), Err(Error::BadValue));
         assert_eq!(check(&image(467, 32, 4)), Err(Error::BadValue));
-        assert_eq!(check(&image(64, 32, 5)), Err(Error::BadValue), "alpha waits");
+        assert_eq!(check(&image(64, 32, 5)), Ok(()), "alpha now supported");
         assert_eq!(check(&[src(1, 64, 32, 4)]), Err(Error::BadHandle));
         let mut many: Vec<Vec<u8>> = (1..=MAX_IMAGES as u16).map(|h| create(h, Class::Image as u8, 0)).collect();
         assert_eq!(check(&many), Ok(()));

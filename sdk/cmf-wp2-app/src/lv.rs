@@ -483,6 +483,19 @@ impl Batch {
         let ptr = px.as_ptr() as u32;
         self.put(0x19, img.0, &[&ptr.to_le_bytes(), &w.to_le_bytes(), &h.to_le_bytes(), &[4]])
     }
+    /// Points an [`Class::Image`] at `px`: `w * h` row-major RGB565 + A8 pixels (3 bytes per pixel, cf 5)
+    /// carried in static data, for images with a transparent background. The loader draws them with LVGL's
+    /// true-colour-alpha format. Requires a loader that accepts cf 5.
+    pub fn set_image_alpha(&mut self, img: Obj, px: &'static [u8], w: u16, h: u16) -> Result<(), LvError> {
+        if !self.live(img) || self.class[img.0 as usize] != Class::Image as u8
+            || !(1..=466).contains(&w) || !(1..=466).contains(&h)
+            || px.len() < usize::from(w) * usize::from(h) * 3
+        {
+            return Err(INVALID);
+        }
+        let ptr = px.as_ptr() as u32;
+        self.put(0x19, img.0, &[&ptr.to_le_bytes(), &w.to_le_bytes(), &h.to_le_bytes(), &[5]])
+    }
 
     /// Creates an [`Class::Image`] bitmap object under `parent` (use [`Batch::set_image`] to give it pixels).
     pub fn image(&mut self, parent: Obj) -> Result<Obj, LvError> {

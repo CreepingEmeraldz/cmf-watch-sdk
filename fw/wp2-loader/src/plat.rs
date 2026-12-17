@@ -106,8 +106,8 @@ mod wp3 {
         pub const FS_READDIR: u32 = M.fs_readdir;
         pub const FS_STAT: u32 = M.fs_stat;
         pub const FS_STATVFS: u32 = M.fs_statvfs;
-        pub const GPS_INFO: u32 = opt(M.gps_info); // not on this model: 0, callers check
-        pub const GPS_STATE: u32 = opt(M.gps_state); // not on this model: 0, callers check
+        pub const GPS_INFO: u32 = opt(M.gps_info);
+        pub const GPS_STATE: u32 = opt(M.gps_state);
         pub const HR_BPM: u32 = opt(M.hr_bpm);
         pub const HR_OWNER: u32 = opt(M.hr_owner);
         pub const HR_WEAR: u32 = opt(M.hr_wear);
@@ -242,7 +242,7 @@ mod wp3 {
         pub const ARC_VALUE: usize = M.arc_value as usize;
     }
 
-    /// What an ABI call with no Watch 3 Pro implementation yet returns (GPS, heart rate, phone media, the
+    /// What an ABI call with no Watch 3 Pro implementation yet returns (the
     /// music tile): -19 (ENODEV). Each is a milestone M3 item.
     pub const E_NODEV: i32 = -19;
     const E_IO: i32 = -5;

@@ -630,6 +630,17 @@ Not proven: real fixes, time to first fix and the fix rate on hardware; what mod
 cost; whether the stock track store's points reach Nothing X outside a workout; whether `$PAIR600` aiding with a
 stale location slows a first fix.
 
+### Watch 3 Pro (`1.0.1.77`)
+
+Read from the disassembly and proven in the emulator with `gps-probe` and a synthetic position.
+
+| Item | Value |
+|---|---|
+| Mode property | `0x6A` (setter `0x101D6AD2`, u32): 0 disables, else enables in that mode. `0x101FC7DC` accepts 0, 1 and 4 to 7; a workout sets 1 or 5 (`0x100864FC`, `0x1008651A`). Property `0x63` is not the GPS here |
+| State | u8 `0x38084D49`: 2 after an enable (`0x101AF2B0`), then 3 while it runs, 0 after a disable (`0x101AF660`). u8 `0x38084D4B` = mode last asked for, reapplied when the running mode ends |
+| Info block | the parser (`0x100316C0`) fills `0x38020C68`, `0xA8` B; a delayed work item (`0x101AF6B4`) started at each GGA copies it to `0x380113D0`, which the getter of property `0x69` (`0x100DDAEC`) returns. A disable clears both |
+| Layout | f64 latitude `+0x68`, f64 longitude `+0x70`, f32 altitude `+0x78`, u32 fix quality `+0x7C`, u32 satellites `+0x80`, u32 time to first fix `+0x84`: the Watch Pro 2's cells, `0x30` later. The loader's `gps_info` is therefore `0x380113D0 + 0x30` |
+
 ## Widget cards (face swipe left)
 
 Static (capstone on the stock `app.bin` with the stub, 2026-11-14); what the emulator proved is under "Emulator
@@ -906,8 +917,7 @@ every stock name to `model::WP3` (fs/heap/load through wp2-core `port.rs`; lv_ob
 0xCB; keys 0x1E / 0x1F / 0x04000001 / 0x71; wake id 0x147; AOD msgbox 0x136; time from the UTC API). The package
 records the model in header byte 0x38 (2; reserved and zero for WP2, so a WP2 stub refuses it, and the WP3 stub
 refuses a loader without it). The stub's view 0x147 loads slot L as the WP2 stub's view.rs does and shows a
-placeholder ("No loader installed") when it cannot. Motor, GPS, heart rate, phone media, the music tile, storage
-inspection, widget cards and pages answer an error on this model (M3).
+placeholder ("No loader installed") when it cannot. The stock music tile, widget cards and pages remain unsupported on this model (M3).
 
 | Item | WP2 1.0.0.73 | Watch 3 Pro 1.0.1.77 |
 |---|---|---|
