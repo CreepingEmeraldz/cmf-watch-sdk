@@ -4,22 +4,24 @@
 //   never sends it down the default branch this hook sits in;
 // - the StubVersion reply carries a model byte after the WP2 fields (`MODEL_ID`), which a host reads to pick DATA;
 // - a loader package must carry this model in header byte 0x38 (wp2-core port.rs; END answers Invalid otherwise);
-// - subset: INFO, StubVersion, BEGIN, DATA, END (full package check), DELETE and PING. MSG and PUSH answer NoApp,
-//   nothing is queued for the host (no EVENT drain, no kick) and there are no widget cards to forget: milestone M3.
+// - INFO, StubVersion, BEGIN, DATA, END (full package check), DELETE, PING, and the app channel as on WP2: MSG into
+//   the running app's inbox, the app's messages out as EVENT frames after a host frame, or at once to a K host
+//   (`wp3_kick`). PUSH answers NoApp and there are no widget cards to forget: milestone M3.
 // Kept apart from the WP2 stub so that one stays byte-identical; the shared parts are wp2-core's proto, pkg, aes and
 // widget code. Every stock address comes from model::WP3.
 use crate::fs::{self, File};
 use core::mem::transmute;
 use core::sync::atomic::Ordering;
 use wp2_core::aes;
+use wp2_core::chan::MSG_MAX;
 use wp2_core::layout::{
-    blob_path, data_path, slot_path, widget_path, StubRam, APP_SIZE, DIR, LOADER_ABI_MINOR, LOADER_SIZE, LOADER_SLOT,
-    STUB_VERSION,
+    blob_path, data_path, slot_path, widget_path, StubRam, APP_PAUSED, APP_SIZE, APP_V11, DIR, LOADER_ABI_MINOR,
+    LOADER_SIZE, LOADER_SLOT, STUB_VERSION,
 };
 use wp2_core::model::WP3 as M;
 use wp2_core::pkg::{check_slot, crc32, file_size, parse_header, HEADER_SIZE, KIND_APP};
 use wp2_core::port::loader_model_ok;
-use wp2_core::proto::{parse, Request, Status, DATA, MAX_DATA};
+use wp2_core::proto::{parse, Request, Status, ANY_SLOT, DATA, EVENT, MAX_DATA};
 use wp2_core::widget::{trailer_head, trailer_len, TRAILER_HEAD};
 
 /// the model byte of the StubVersion reply: 1 = Watch Pro 2 (whose stub sends none), 2 = Watch 3 Pro
@@ -49,6 +51,19 @@ extern "C" fn wp3_ble_c(buf: *mut u8, len: u16, frame: *const u8) -> i32 {
     let rc = frame_c(buf, len, frame);
     ram().busy.store(0, Ordering::Release);
     rc
+}
+
+/// Called by the loader on the app thread right after the app queued a message: a K host gets it at once (the WP2
+/// stub's `wp2_kick`). K frames are sealed in software, so the stock crypto buffers are not touched here.
+pub extern "C" fn wp3_kick() {
+    let ram = ram();
+    if ram.busy.swap(1, Ordering::Acquire) != 0 {
+        return; // the BLE thread is in the frame path and drains after its reply
+    }
+    if ram.chan_mode == 1 {
+        drain(ram);
+    }
+    ram.busy.store(0, Ordering::Release);
 }
 
 fn ours(c2: u16) -> bool {
@@ -87,6 +102,7 @@ fn frame_c(buf: *mut u8, len: u16, frame: *const u8) -> i32 {
     };
     let key = session_word();
     if ram.host_key != key || ram.chan_mode != k as u8 {
+        ram.outbox.clear(); // what an earlier host left queued
         ram.host_key = key;
         ram.chan_mode = k as u8;
     }
@@ -95,7 +111,60 @@ fn frame_c(buf: *mut u8, len: u16, frame: *const u8) -> i32 {
     let mut out = [0u8; MAX_REPLY];
     let size = handle(ram, request, payload, &mut out);
     let _ = reply(ram, c2, &out[..size]);
+    drain(ram);
     rc
+}
+
+// a host listens: the stream is connected and the stock session word is still the one of the last frame of ours; a
+// stock host also needs the authkey (a confirmed bind popup zeroes it)
+fn host_listens(ram: &StubRam) -> bool {
+    let ctx = unsafe { (M.wewear_ctx as *const u32).read_volatile() };
+    ram.host_key != 0
+        && ctx != 0
+        && unsafe { ((ctx + 4) as *const u8).read_volatile() } & 1 != 0
+        && session_word() == ram.host_key
+        && (ram.chan_mode == 1 || keyed(M.authkey))
+}
+
+// The app's messages as EVENT frames, after the reply to a host frame or from `wp3_kick`. A frame goes out only
+// when all of it fits in the stream; the rest waits for the next pass.
+fn drain(ram: &mut StubRam) {
+    while let Some(m) = ram.outbox.peek(0).copied() {
+        if !host_listens(ram) {
+            ram.outbox.clear();
+            return;
+        }
+        let mut plain = [0u8; 2 + MSG_MAX];
+        plain[0] = ram.out_seq;
+        plain[1] = m.slot;
+        let n = usize::from(m.len).min(MSG_MAX);
+        let frame = HEADER_LEN + (2 + n + 4) / 16 * 16 + 16;
+        let stream = unsafe { *((*(M.wewear_ctx as *const u32) + 0x18) as *const u32) };
+        let space: extern "C" fn(u32) -> i32 = unsafe { transmute(M.stream_space as usize) };
+        if space(stream) < frame as i32 {
+            return;
+        }
+        plain[2..2 + n].copy_from_slice(&m.data[..n]);
+        if !reply(ram, EVENT, &plain[..2 + n]) {
+            return;
+        }
+        ram.out_seq = ram.out_seq.wrapping_add(1);
+        ram.outbox.pop();
+    }
+}
+
+// only to the running ABI 1.1 app, and not while a stock popup covers it
+fn msg(ram: &mut StubRam, slot: u8, data: &[u8]) -> Status {
+    let running = ram.running_slot;
+    if ram.app_flags & APP_V11 == 0 || running == LOADER_SLOT || (slot != ANY_SLOT && slot != running) {
+        Status::NoApp
+    } else if ram.app_flags & APP_PAUSED != 0 {
+        Status::Paused
+    } else if !ram.inbox.push(running, data) {
+        Status::Full
+    } else {
+        Status::Ok
+    }
 }
 
 fn session_word() -> u32 {
@@ -120,7 +189,7 @@ fn keyed(addr: u32) -> bool {
     unsafe { core::slice::from_raw_parts(addr as *const u8, 16) }.iter().any(|&b| b != 0)
 }
 
-// true once the frame is in the stream; the reply opcode is the request's | 0xA000 (DATA: 0xB0A9)
+// true once the frame is in the stream; the reply opcode is the request's | 0xA000 (DATA: 0xB0A9, EVENT stays EVENT)
 fn reply(ram: &mut StubRam, c2: u16, plain: &[u8]) -> bool {
     let encrypt: extern "C" fn(*mut u16, *const u8, u32, u32) -> *const u8 =
         unsafe { transmute(M.encrypt as usize) };
@@ -193,12 +262,13 @@ fn handle(ram: &mut StubRam, c2: u16, payload: &[u8], out: &mut [u8; MAX_REPLY])
             };
             status(out, s)
         }
-        // no loader on this model yet: nothing runs, nothing takes a message or a widget record
+        Ok(Request::Msg { slot, data }) => status(out, msg(ram, slot, data)),
         Ok(Request::Ping) => {
             out[..3].copy_from_slice(&[Status::Ok as u8, ram.running_slot, ram.app_flags]);
             3
         }
-        Ok(Request::Msg { .. }) | Ok(Request::Push { .. }) => status(out, Status::NoApp),
+        // no widget cards on this model yet
+        Ok(Request::Push { .. }) => status(out, Status::NoApp),
     }
 }
 

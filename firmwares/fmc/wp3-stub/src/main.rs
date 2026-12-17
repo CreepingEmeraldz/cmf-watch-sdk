@@ -85,6 +85,8 @@ extern "C" fn wp3_boot_c() {
     ram.api = 1;
     ram.stub_version = STUB_VERSION;
     ram.version_magic = VERSION_MAGIC;
+    ram.kick = ble::wp3_kick as *const () as usize as u32;
+    ram.kick_magic = wp2_core::layout::KICK_MAGIC;
 }
 
 // ResFbHeap blocks through the stock UI allocator (type 2), as the stock app list allocates its icons. Never the
