@@ -59,6 +59,13 @@ pub fn capacity(s: &[u32; 4]) -> Result<(u32, u32), i32> {
     let free = s[1].checked_mul(s[3]).ok_or(-75)?;
     Ok((total, free))
 }
+/// A mounted filesystem must fit the partition whose mount was selected.
+pub fn volume_capacity(stats: &[u32; 4], reserved: u32) -> Result<(u32, u32), i32> {
+    let measured = capacity(stats)?;
+    if measured.0 > reserved { return Err(-5); }
+    Ok(measured)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +100,12 @@ mod tests {
         assert_eq!(capacity(&[512, 4096, 100, 25]), Ok((409600, 102400)));
         assert_eq!(capacity(&[512, 4096, 100, 101]), Err(-95));
         assert_eq!(capacity(&[512, 4096, u32::MAX, 0]), Err(-75));
+    }
+    #[test]
+    fn mounted_volume_cannot_exceed_its_reservation() {
+        assert_eq!(volume_capacity(&[512, 4096, 100, 25], 409600), Ok((409600, 102400)));
+        assert_eq!(volume_capacity(&[512, 4096, 100, 25], 409599), Err(-5));
+        assert_eq!(volume_capacity(&[512, 4096, 100, 25], 0), Err(-5));
     }
     #[test]
     fn malformed_partition_table() {

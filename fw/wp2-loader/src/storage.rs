@@ -363,7 +363,8 @@ pub fn execute(buf: &mut [u8]) -> i32 {
                 if rc < 0 {
                     return Err(rc);
                 }
-                let (total, free) = storage::capacity(&raw)?;
+                let reserved = storage::partition(table()?, i, 2)?;
+                let (total, free) = storage::volume_capacity(&raw, reserved)?;
                 out[..path.to_bytes().len()].copy_from_slice(path.to_bytes());
                 put(out, 16, total);
                 put(out, 20, free);
