@@ -7,7 +7,7 @@ pub const MAX_PARTITIONS: usize = 30;
 /// Standalone storage request: 128-byte payload, op/index/reserved followed by output space.
 pub const PAYLOAD: usize = 128;
 pub fn request(b: &[u8]) -> Option<(u8, u16)> {
-    if b.len() == 4 + PAYLOAD && b[..4] == [OP, PAYLOAD as u8, 0, 0] && b[7] == 0 && b[4] <= 8 {
+    if b.len() == 4 + PAYLOAD && b[..4] == [OP, PAYLOAD as u8, 0, 0] && b[7] == 0 && b[4] <= 9 {
         Some((b[4], u16::from_le_bytes([b[5], b[6]])))
     } else {
         None
@@ -74,6 +74,8 @@ mod tests {
         assert_eq!(request(&b), None);
         b[7] = 0;
         b[4] = 9;
+        assert_eq!(request(&b), Some((9, 95)));
+        b[4] = 10;
         assert_eq!(request(&b), None);
         b[4] = 0;
         b[2] = 1;
@@ -149,5 +151,27 @@ mod dirent_tests {
         assert_eq!(dirent_size(&wp3[..260]), Err(-5));
         wp3[0] = 2;
         assert_eq!(dirent_size(&wp3), Err(-5));
+    }
+}
+
+
+pub fn volume_path(wp3: bool, device: u8, file_id: u8) -> Result<&'static core::ffi::CStr, i32> {
+    match (device, file_id) {
+        (2, 40) => Ok(c"/NAND:"),
+        (2, 15) if wp3 => Ok(c"/NAND2:"),
+        _ => Err(-95),
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+    #[test]
+    fn only_verified_file_volumes_are_exposed() {
+        assert_eq!(volume_path(false, 2, 40).unwrap().to_bytes(), b"/NAND:");
+        assert_eq!(volume_path(true, 2, 15).unwrap().to_bytes(), b"/NAND2:");
+        assert_eq!(volume_path(false, 2, 15), Err(-95));
+        assert_eq!(volume_path(true, 0, 15), Err(-95));
+        assert_eq!(volume_path(true, 2, 14), Err(-95));
     }
 }

@@ -17,11 +17,11 @@ fn table() -> Result<&'static [u8], i32> {
     storage::partition_count(b)?;
     Ok(b)
 }
-fn mount() -> Result<u32, i32> {
+fn mount_at(path: &core::ffi::CStr) -> Result<u32, i32> {
     let mut mp = 0;
     let find: extern "C" fn(*mut u32, *const u8, *mut usize) -> i32 =
         unsafe { transmute(stock::FS_FIND_MOUNT as usize) };
-    let rc = find(&mut mp, c"/NAND:".as_ptr().cast(), core::ptr::null_mut());
+    let rc = find(&mut mp, path.as_ptr().cast(), core::ptr::null_mut());
     if rc < 0 {
         return Err(rc);
     }
@@ -32,6 +32,9 @@ fn mount() -> Result<u32, i32> {
         return Err(-95);
     }
     Ok(mp)
+}
+fn mount() -> Result<u32, i32> {
+    mount_at(c"/NAND:")
 }
 fn size(mp: u32, path: &[u8]) -> Result<u32, i32> {
     // Production dirent, see stock::FS_STAT.
@@ -344,6 +347,27 @@ pub fn execute(buf: &mut [u8]) -> i32 {
                 let f = buffer().files[i];
                 put(out, 0, f.size);
                 out[4..4 + PATH_MAX].copy_from_slice(&f.path);
+            }
+            9 => {
+                let meta = storage::partition(table()?, i, 0)?;
+                let path = storage::volume_path(
+                    cfg!(feature = "wp3"),
+                    ((meta >> 20) & 15) as u8,
+                    (meta >> 8) as u8,
+                )?;
+                let mp = mount_at(path)?;
+                let statvfs: extern "C" fn(u32, *const u8, *mut u32) -> i32 =
+                    unsafe { transmute(stock::FS_STATVFS as usize) };
+                let mut raw = [0u32; 4];
+                let rc = statvfs(mp, path.as_ptr().cast(), raw.as_mut_ptr());
+                if rc < 0 {
+                    return Err(rc);
+                }
+                let (total, free) = storage::capacity(&raw)?;
+                out[..path.to_bytes().len()].copy_from_slice(path.to_bytes());
+                put(out, 16, total);
+                put(out, 20, free);
+                put(out, 24, raw[1]);
             }
             _ => return Err(-22),
         }
