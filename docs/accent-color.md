@@ -18,6 +18,13 @@ Because the palette belongs to the face, no color *names* exist on the watch. `w
 is the WP2 Activity Mood palette, sampled from the panel in the emulator (the emulator dims colors, so a
 shade may read darker than on the watch).
 
+## Watch 3 Pro
+
+The same entry layout on 1.0.1.77, with the list at `0x38026CAC` (`wfguard::WP3`). Turning the crown in the
+Duskscape editor writes 1 to 7 to `+7`: orange, grey, red, yellow, green, cream, mint
+(`cmf_wp2_app::accent::PALETTE_WP3`, sampled from the editor's color dots in the emulator). The other faces' colors are
+not sampled.
+
 ## The call
 
 SDK: `cmf_wp2_app::accent::Accent`.
@@ -27,7 +34,7 @@ use cmf_wp2_app::accent::Accent;
 let Ok(accent) = Accent::open(api) else { /* older loader: no accent service */ };
 let face = accent.face()?;        // Face { count, active, att, kind, id, color }
 face.color;                      // the index, e.g. 1
-face.color();                    // Some(("Red", 0xA141)) from the palette
+face.color();                    // Some(("Red", 0xA141)) from the watch's palette, None when the face is not sampled
 face.kind_name();                // "Built-in" | "Album" | "Download"
 ```
 
@@ -57,10 +64,11 @@ record start):
 | 14 | active face attributes |
 | 15 | active face kind (0 built-in, 1 album/photo, 2 download) |
 | 16 | **accent color index** |
+| 17 | model: 0 Watch Pro 2, 1 Watch 3 Pro |
 | 20 | active face id u32 LE |
 
 Returns 0 (response filled), 1 (face list not ready, response zeroed), `-22` (malformed request), `-95`
-(Watch 3 Pro loader: the face list address is the Watch Pro 2's).
+(Watch 3 Pro loader before it had the face list).
 
 `0x1E` is the first opcode free after the memory arena's `0x1D`; an older loader answers `-22` to it.
 

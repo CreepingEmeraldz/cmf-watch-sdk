@@ -599,7 +599,7 @@ The active watch face and the accent color the user picked for it in the face ed
 show. Loader only: an ACCENT record on `lv_submit`, op `0x1E` (the first opcode free after the memory
 service's `0x1D`). SDK: `cmf_wp2_app::accent::Accent`. Full description (what the watch stores, the wire
 format, the palette and how agents should use it): [accent-color.md](accent-color.md). An older loader
-answers `-22`; the Watch 3 Pro loader `-95`.
+answers `-22`; an older Watch 3 Pro loader `-95`.
 
 ## Hiding the status bar (next loader, no ABI bump)
 
