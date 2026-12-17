@@ -295,7 +295,8 @@ pager"). Emulator proof: `tests/test_pager_e2e.py` `test_hpager` (ui-gallery `!h
 The phone's music, as the stock music view and workout screen control it (ux2sys, getter `0x100E082C(prop, out)`,
 setter `0x100E07B8`): `0x31` phone link (u32), `0x4C` media available (u32), `0x4D` playing (u32), `0x4E` command
 (set, u32: 1 play, 2 pause, 3 previous, 4 next; the stock sends it only when `0x31` and `0x4C` are non-zero),
-`0x4F` title `[0..0x40]` and artist `[0x41..0x81]` (NUL-terminated). Reading the volume (`0x50`) is not offered; volume up and down are (MEDIA_KEY 5, 6).
+`0x4F` title `[0..0x40]` and artist `[0x41..0x81]` (NUL-terminated). Watch 3 Pro 1.0.1.77: `0x34`, `0x53`, `0x54`, `0x55`, `0x56`,
+same sizes and the same command values. Reading the volume (`0x50`) is not offered; volume up and down are (MEDIA_KEY 5, 6).
 
 - **MEDIA_KEY** record, alone in a batch: `[0x16, 1, 0, 0, cmd]`, cmd 1..=4, and since the loader after 2026-11-19 5 volume up
   and 6 volume down (the volume popup's own commands, one phone volume step each). The UI tick checks the link and
