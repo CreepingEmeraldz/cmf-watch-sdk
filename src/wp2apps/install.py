@@ -185,9 +185,19 @@ async def upload(s, slot: int, data: bytes, data_opcode: int = DATA) -> None:
     """data_opcode: the stub's (Stub.data_opcode); DATA for a Watch Pro 2 stub."""
     await _call(s, BEGIN, struct.pack("<BII", slot, len(data), zlib.crc32(data)))
     for offset, part in chunks(data):
+        want = offset + len(part)
         reply = await _call(s, data_opcode, struct.pack("<I", offset) + part)
-        if struct.unpack("<I", reply)[0] != offset + len(part):
-            raise ValueError(f"watch expects offset {struct.unpack('<I', reply)[0]}, sent {offset + len(part)}")
+        # a reply seen twice (some BlueZ setups) leaves its copy to be read as the next chunk's: the right one follows
+        for _ in range(4):
+            if struct.unpack("<I", reply)[0] == want:
+                break
+            try:
+                reply = (await _late(s, data_opcode | 0xA000, 2.0))[1:]
+            except TimeoutError:
+                break
+            trace("late DATA ->", reply.hex())
+        if struct.unpack("<I", reply)[0] != want:
+            raise ValueError(f"watch expects offset {struct.unpack('<I', reply)[0]}, sent {want}")
     await _call(s, END, b"\0")
 
 
