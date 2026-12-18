@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 import enum
@@ -7,6 +9,11 @@ import zlib
 
 from . import package
 from .link import SYSTEM
+
+def trace(*parts) -> None:
+    if os.environ.get("WP2_TRACE"):
+        print("trace:", *parts, file=sys.stderr)
+
 
 MAX_DATA = 128
 SLOTS = 16  # stub 8; a stub before it takes 0..7 (`slots`)
@@ -53,6 +60,7 @@ def chunks(data: bytes) -> Iterator[tuple[int, bytes]]:
 
 async def _call(s, c2: int, payload: bytes) -> bytes:
     reply = await s.request(SYSTEM, c2, payload, c2 | 0xA000)
+    trace(f"{c2:#06x}", payload[:8].hex(), "->", len(reply), reply[:12].hex())
     if not reply:
         raise ValueError("empty reply")
     if reply[0] == Status.LATER and len(reply) == 5:
@@ -68,6 +76,14 @@ async def _call(s, c2: int, payload: bytes) -> bytes:
 
 async def info(s, slot: int) -> Header | None:
     raw = await _call(s, INFO, bytes([slot]))
+    if len(raw) == 5:
+        # a stub version answer (status, release u32, abi_minor), not this slot's: it came late from an earlier
+        # request. This slot's own answer follows it.
+        try:
+            raw = (await _late(s, INFO | 0xA000))[1:]
+        except TimeoutError:
+            raise ValueError("header is 5 bytes") from None
+        trace("late INFO ->", len(raw))
     if not raw:
         return None
     if len(raw) != package.HEADER_SIZE:
@@ -104,6 +120,7 @@ async def _late(s, expect: int, timeout: float = 3.0) -> bytes:
 async def stub(s) -> Stub:
     """Which stub the watch runs. Stock firmware has none and doesn't answer at all (the request times out)."""
     reply = await s.request(SYSTEM, INFO, bytes([STUB_SLOT]), INFO | 0xA000)
+    trace("stub version request ->", len(reply), reply[:12].hex())
     if reply[:1] == bytes([Status.BAD_REQUEST]):
         return Stub(1, None)
     if len(reply) == 1 + package.HEADER_SIZE and reply[1:5] == package.MAGIC:
