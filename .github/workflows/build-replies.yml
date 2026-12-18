@@ -1,0 +1,26 @@
+name: build replies
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: thumbv7em-none-eabi }
+      - uses: astral-sh/setup-uv@v5
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y llvm
+          cargo install resvg --locked
+          # scripts use llvm-objcopy by that name; Ubuntu ships it versioned
+          sudo ln -sf "$(ls /usr/bin/llvm-objcopy-* | head -1)" /usr/local/bin/llvm-objcopy
+      - name: Host tests
+        working-directory: sdk
+        run: cargo test -p replies --target x86_64-unknown-linux-gnu
+      - name: Build
+        run: |
+          uv run --locked python --version
+          scripts/build-app replies 1
+          ls -l target/replies.wp2app
+      - uses: actions/upload-artifact@v4
+        with: { name: replies-wp2app, path: target/replies.wp2app }
