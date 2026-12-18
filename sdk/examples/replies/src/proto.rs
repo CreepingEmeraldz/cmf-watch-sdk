@@ -1,0 +1,304 @@
+//! Messages between the watch app and the phone companion (docs/abi-1.1.md channel, 1..=128 bytes each).
+//!
+//! Phone to watch:
+//!   `N id flags age app 1F title 1F text`  a notification (flags bit 0: can be replied to, bit 1: `T` follows)
+//!   `T id text`                           more text for notification `id`
+//!   `D id`                                 gone on the phone
+//!   `S count`                              the phone has sent everything it holds
+//!   `A id status`                          reply result: 0 sent, 1 failed, 2 notification no longer there
+//! Watch to phone:
+//!   `H version`                            the app opened: send what is unread
+//!   `R id flags text`                      a reply (flags bit 0: another `R` follows)
+//!   `X id`                                 dismiss on the phone
+
+pub const MAX_ITEMS: usize = 10;
+pub const APP_MAX: usize = 14;
+pub const TITLE_MAX: usize = 24;
+pub const TEXT_MAX: usize = 230;
+pub const REPLY_MAX: usize = 240;
+pub const SEP: u8 = 0x1F;
+pub const VERSION: u8 = 1;
+/// Text bytes in one `R` message: 128 minus the three header bytes.
+pub const R_CHUNK: usize = 125;
+
+pub const FLAG_REPLY: u8 = 1;
+
+#[derive(Debug, PartialEq)]
+pub enum Host<'a> {
+    New { id: u8, flags: u8, age: u8, app: &'a [u8], title: &'a [u8], text: &'a [u8] },
+    More { id: u8, text: &'a [u8] },
+    Del { id: u8 },
+    Sync { count: u8 },
+    Ack { id: u8, status: u8 },
+}
+
+pub fn parse(m: &[u8]) -> Option<Host<'_>> {
+    match (*m.first()?, m.len()) {
+        (b'N', 4..) => {
+            let mut parts = m[4..].splitn(3, |&b| b == SEP);
+            let (app, title, text) = (parts.next()?, parts.next()?, parts.next().unwrap_or(&[]));
+            Some(Host::New { id: m[1], flags: m[2], age: m[3], app, title, text })
+        }
+        (b'T', 3..) => Some(Host::More { id: m[1], text: &m[2..] }),
+        (b'D', 2..) => Some(Host::Del { id: m[1] }),
+        (b'S', 2..) => Some(Host::Sync { count: m[1] }),
+        (b'A', 3..) => Some(Host::Ack { id: m[1], status: m[2] }),
+        _ => None,
+    }
+}
+
+pub fn hello(out: &mut [u8; 2]) -> &[u8] {
+    *out = [b'H', VERSION];
+    &out[..]
+}
+
+pub fn dismiss(out: &mut [u8; 2], id: u8) -> &[u8] {
+    *out = [b'X', id];
+    &out[..]
+}
+
+/// One `R` message carrying `text` (at most [`R_CHUNK`] bytes).
+pub fn reply<'a>(out: &'a mut [u8; 128], id: u8, more: bool, text: &[u8]) -> &'a [u8] {
+    let n = text.len().min(R_CHUNK);
+    out[0] = b'R';
+    out[1] = id;
+    out[2] = more as u8;
+    out[3..3 + n].copy_from_slice(&text[..n]);
+    &out[..3 + n]
+}
+
+fn clean(dst: &mut [u8], src: &[u8]) -> u8 {
+    let n = src.len().min(dst.len());
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = if (32..=126).contains(&s) { s } else if matches!(s, 9 | 10 | 13) { b' ' } else { b'?' };
+    }
+    n as u8
+}
+
+#[derive(Clone, Copy)]
+pub struct Item {
+    pub id: u8,
+    pub flags: u8,
+    pub unread: bool,
+    /// Watch clock when it arrived, and its age in minutes then.
+    pub rx: u32,
+    pub age0: u8,
+    app_len: u8,
+    title_len: u8,
+    text_len: u8,
+    app: [u8; APP_MAX],
+    title: [u8; TITLE_MAX],
+    text: [u8; TEXT_MAX],
+}
+
+impl Item {
+    pub const EMPTY: Item = Item {
+        id: 0,
+        flags: 0,
+        unread: false,
+        rx: 0,
+        age0: 0,
+        app_len: 0,
+        title_len: 0,
+        text_len: 0,
+        app: [0; APP_MAX],
+        title: [0; TITLE_MAX],
+        text: [0; TEXT_MAX],
+    };
+
+    pub fn repliable(&self) -> bool {
+        self.flags & FLAG_REPLY != 0
+    }
+    pub fn app(&self) -> &str {
+        core::str::from_utf8(&self.app[..self.app_len as usize]).unwrap_or("")
+    }
+    pub fn title(&self) -> &str {
+        core::str::from_utf8(&self.title[..self.title_len as usize]).unwrap_or("")
+    }
+    pub fn text(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.text_len as usize]).unwrap_or("")
+    }
+
+    /// Minutes since the notification was posted, as of watch time `now` (ms).
+    pub fn age_min(&self, now: u32) -> u32 {
+        self.age0 as u32 + now.wrapping_sub(self.rx) / 60_000
+    }
+
+    fn push_text(&mut self, t: &[u8]) {
+        let at = self.text_len as usize;
+        let room = TEXT_MAX - at;
+        self.text_len += clean(&mut self.text[at..at + t.len().min(room)], t);
+    }
+}
+
+pub struct Store {
+    pub items: [Item; MAX_ITEMS],
+    pub len: usize,
+}
+
+impl Store {
+    pub const fn new() -> Store {
+        Store { items: [Item::EMPTY; MAX_ITEMS], len: 0 }
+    }
+
+    pub fn find(&self, id: u8) -> Option<usize> {
+        self.items[..self.len].iter().position(|i| i.id == id)
+    }
+
+    pub fn remove(&mut self, id: u8) -> bool {
+        let Some(i) = self.find(id) else { return false };
+        self.items.copy_within(i + 1..self.len, i);
+        self.len -= 1;
+        true
+    }
+
+    pub fn unread(&self) -> usize {
+        self.items[..self.len].iter().filter(|i| i.unread).count()
+    }
+
+    /// Applies one host message. Returns true when the list changed.
+    pub fn apply(&mut self, m: &Host, now: u32) -> bool {
+        match *m {
+            Host::New { id, flags, age, app, title, text } => {
+                self.remove(id);
+                let mut it = Item::EMPTY;
+                it.id = id;
+                it.flags = flags;
+                it.unread = true;
+                it.rx = now;
+                it.age0 = age;
+                it.app_len = clean(&mut it.app, app);
+                it.title_len = clean(&mut it.title, title);
+                it.push_text(text);
+                if self.len == MAX_ITEMS {
+                    self.len -= 1;
+                }
+                self.items.copy_within(0..self.len, 1);
+                self.items[0] = it;
+                self.len += 1;
+                true
+            }
+            Host::More { id, text } => match self.find(id) {
+                Some(i) => {
+                    self.items[i].push_text(text);
+                    true
+                }
+                None => false,
+            },
+            Host::Del { id } => self.remove(id),
+            Host::Sync { .. } | Host::Ack { .. } => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_msg(id: u8, text: &str) -> Vec<u8> {
+        let mut v = vec![b'N', id, 1, 3];
+        v.extend_from_slice(b"WhatsApp");
+        v.push(SEP);
+        v.extend_from_slice(b"Mum");
+        v.push(SEP);
+        v.extend_from_slice(text.as_bytes());
+        v
+    }
+
+    #[test]
+    fn parses_every_kind() {
+        let m = new_msg(7, "hi there");
+        match parse(&m).unwrap() {
+            Host::New { id, flags, age, app, title, text } => {
+                assert_eq!((id, flags, age), (7, 1, 3));
+                assert_eq!((app, title, text), (&b"WhatsApp"[..], &b"Mum"[..], &b"hi there"[..]));
+            }
+            _ => panic!(),
+        }
+        assert_eq!(parse(&[b'D', 9]), Some(Host::Del { id: 9 }));
+        assert_eq!(parse(&[b'A', 9, 1]), Some(Host::Ack { id: 9, status: 1 }));
+        assert_eq!(parse(&[b'S', 4]), Some(Host::Sync { count: 4 }));
+        assert_eq!(parse(&[b'T', 2, b'x']), Some(Host::More { id: 2, text: b"x" }));
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&[b'Z', 1, 2, 3]), None);
+        assert_eq!(parse(&[b'N', 1, 1]), None);
+    }
+
+    #[test]
+    fn new_item_goes_first_and_replaces_same_id() {
+        let mut s = Store::new();
+        for (id, t) in [(1, "a"), (2, "b"), (3, "c")] {
+            let m = new_msg(id, t);
+            assert!(s.apply(&parse(&m).unwrap(), 0));
+        }
+        assert_eq!(s.items[0].id, 3);
+        let m = new_msg(1, "updated");
+        s.apply(&parse(&m).unwrap(), 5);
+        assert_eq!((s.len, s.items[0].id, s.items[0].text()), (3, 1, "updated"));
+        assert_eq!(s.items[1].id, 3);
+    }
+
+    #[test]
+    fn full_store_drops_the_oldest() {
+        let mut s = Store::new();
+        for id in 1..=12u8 {
+            let m = new_msg(id, "x");
+            s.apply(&parse(&m).unwrap(), 0);
+        }
+        assert_eq!(s.len, MAX_ITEMS);
+        assert_eq!(s.items[0].id, 12);
+        assert_eq!(s.items[MAX_ITEMS - 1].id, 3);
+    }
+
+    #[test]
+    fn more_text_appends_and_caps() {
+        let mut s = Store::new();
+        let m = new_msg(1, "start ");
+        s.apply(&parse(&m).unwrap(), 0);
+        s.apply(&Host::More { id: 1, text: b"middle " }, 0);
+        assert_eq!(s.items[0].text(), "start middle ");
+        s.apply(&Host::More { id: 1, text: &[b'z'; 400] }, 0);
+        assert_eq!(s.items[0].text().len(), TEXT_MAX);
+        assert!(!s.apply(&Host::More { id: 99, text: b"x" }, 0));
+    }
+
+    #[test]
+    fn remove_and_unread() {
+        let mut s = Store::new();
+        for id in 1..=3u8 {
+            let m = new_msg(id, "x");
+            s.apply(&parse(&m).unwrap(), 0);
+        }
+        assert_eq!(s.unread(), 3);
+        assert!(s.remove(2));
+        assert!(!s.remove(2));
+        assert_eq!((s.len, s.items[0].id, s.items[1].id), (2, 3, 1));
+    }
+
+    #[test]
+    fn text_is_ascii_clean() {
+        let mut s = Store::new();
+        let mut m = new_msg(1, "");
+        m.extend_from_slice(&[b'a', 0xC3, 0xA9, b'\n', b'b']);
+        s.apply(&parse(&m).unwrap(), 0);
+        assert_eq!(s.items[0].text(), "a?? b");
+    }
+
+    #[test]
+    fn age_advances_with_the_watch_clock() {
+        let mut s = Store::new();
+        let m = new_msg(1, "x");
+        s.apply(&parse(&m).unwrap(), 1000);
+        assert_eq!(s.items[0].age_min(1000), 3);
+        assert_eq!(s.items[0].age_min(1000 + 125_000), 5);
+    }
+
+    #[test]
+    fn reply_chunks() {
+        let mut out = [0u8; 128];
+        let m = reply(&mut out, 9, true, &[b'a'; 200]);
+        assert_eq!((m.len(), m[0], m[1], m[2]), (128, b'R', 9, 1));
+        let m = reply(&mut out, 9, false, b"hello");
+        assert_eq!(m, b"R\x09\x00hello");
+    }
+}
