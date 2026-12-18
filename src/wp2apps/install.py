@@ -92,6 +92,10 @@ async def stub(s) -> Stub:
     reply = await s.request(SYSTEM, INFO, bytes([STUB_SLOT]), INFO | 0xA000)
     if reply[:1] == bytes([Status.BAD_REQUEST]):
         return Stub(1, None)
+    if len(reply) == 1 + package.HEADER_SIZE and reply[1:5] == package.MAGIC:
+        # some stubs read every slot above the app slots as the loader's: the answer is the loader's header,
+        # so the stub predates the readable version, same as BAD_REQUEST
+        return Stub(1, None)
     if len(reply) not in (6, 7) or reply[0] != Status.OK or len(reply) == 7 and reply[6] not in DATA_OPCODES:
         raise ValueError(f"unexpected stub version reply {reply.hex()}")
     return Stub(struct.unpack_from("<I", reply, 1)[0], reply[5], reply[6] if len(reply) == 7 else MODEL_WP2)
