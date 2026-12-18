@@ -201,6 +201,11 @@ async def with_watch(args, action, resume: bool = False):
         await session.handshake(gatt, key=cached_key(target) if resume else None)
         if resume:
             cache_key(target, session.key)
+        else:
+            await asyncio.sleep(0.3)  # a doubled notification of the handshake's last reply may still be on its way
+            while not session.frames.empty():
+                session.frames.get_nowait()
+            session.dedupe = True
         return await action(session)
 
 

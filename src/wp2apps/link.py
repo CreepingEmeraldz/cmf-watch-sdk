@@ -103,9 +103,22 @@ class Session:
         self.events = asyncio.Queue(maxsize=256)
         self.shell = asyncio.Queue()
         self.parser = Parser()
+        # Some Linux/BlueZ setups deliver every notification twice. With `dedupe` on (sequential commands only:
+        # install, list, remove), a frame equal to the one before it with no host write in between is dropped:
+        # a request always draws one reply, so it can only be that frame again.
+        self.dedupe = False
+        self.writes = 0
+        self._last = None
 
     async def attach(self, gatt):
         self.gatt = gatt
+        inner = gatt.write
+
+        async def counted(uuid, data, response=True):
+            self.writes += 1
+            return await inner(uuid, data, response)
+
+        gatt.write = counted
         await self.gatt.subscribe(CMD_N, lambda data: [self._route(f) for f in self.parser.feed(data)])
         await self.gatt.subscribe(SHELL_N, self.shell.put_nowait)
         # the stock app treats the third subscription as "phone ready"; the shell is silent before it
@@ -113,6 +126,11 @@ class Session:
         await asyncio.sleep(0.6)
 
     def _route(self, f) -> None:
+        if self.dedupe:
+            mark = (f, self.writes)
+            if self._last is not None and self._last[0] == f and self._last[1] == self.writes:
+                return
+            self._last = mark
         if f[:2] == (SYSTEM, PING_REPLY):
             self.pings.put_nowait(f)
         elif f[:2] != (SYSTEM, STUB_EVENT):
