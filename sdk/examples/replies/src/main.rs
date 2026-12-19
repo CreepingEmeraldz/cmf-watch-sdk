@@ -23,7 +23,7 @@ mod device {
     use crate::kbd::{self, Chip, Draft, Key, Kind, Layer, MAX_KEYS};
     use crate::proto::{self, Host, Store};
     use crate::ui::{self, MsgHit, QUICK};
-    use cmf_wp2_app::{Api, BUTTON, CROWN, Event, MESSAGE, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+    use cmf_wp2_app::{Api, BUTTON, CROWN, Event, MESSAGE, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
     use cmf_wp2_ui::haptic::{self, Motor};
 
     cmf_wp2_app::entry!(main);
@@ -54,6 +54,13 @@ mod device {
         (now.wrapping_sub(t) as i32) >= 0
     }
 
+    struct Drag {
+        x: i32,
+        y: i32,
+        step_y: i32,
+        moved: bool,
+    }
+
     struct App {
         st: &'static mut Store,
         d: &'static mut Draft,
@@ -73,6 +80,10 @@ mod device {
         awake: bool,
         /// An event that came in while the list was scrolling: handled right after it.
         carry: Option<Event>,
+        /// A finger down on the inbox: where it started, where the last card step was taken, and whether it moved.
+        drag: Option<Drag>,
+        /// The phone handed the reply to the app but saw no sign that the app sent it.
+        unconfirmed: bool,
     }
 
     impl App {
@@ -123,7 +134,7 @@ mod device {
                         Some(q) => self.quick_text(q),
                         None => self.d.text(),
                     };
-                    ui::sent(api, to, app, text);
+                    ui::sent(api, to, app, text, self.unconfirmed);
                 }
                 Scr::Failed => ui::failed(api, self.why),
             }
@@ -209,9 +220,11 @@ mod device {
                     }
                     Host::Ack { id, status } => {
                         if self.scr == Scr::Sending && id == self.cur {
-                            if status == 0 {
+                            if status == 0 || status == 3 {
+                                self.unconfirmed = status == 3;
+                                self.remember_reply();
                                 motor.play(haptic::DONE);
-                                self.deadline = now.wrapping_add(SENT_MS);
+                                self.deadline = now.wrapping_add(if status == 3 { SENT_MS * 2 } else { SENT_MS });
                                 self.go(api, Scr::Sent, now);
                             } else {
                                 motor.play(haptic::ALERT);
@@ -422,12 +435,28 @@ mod device {
             false
         }
 
+        /// Keeps what was just sent under the message it answered, so the message screen reads as a conversation.
+        fn remember_reply(&mut self) {
+            let mut tmp = [0u8; proto::MINE_MAX];
+            let src: &[u8] = match self.quick {
+                Some(q) => self.quick_text(q).as_bytes(),
+                None => self.d.bytes(),
+            };
+            let n = src.len().min(proto::MINE_MAX);
+            tmp[..n].copy_from_slice(&src[..n]);
+            if let Some(i) = self.st.find(self.cur) {
+                self.st.items[i].set_mine(&tmp[..n]);
+                self.st.items[i].unread = false;
+            }
+        }
+
         fn finish_sent(&mut self, api: &Api, now: u32) {
-            self.st.remove(self.cur);
             self.d.clear();
             self.quick = None;
             self.sel = self.sel.min(self.st.len.saturating_sub(1));
-            self.go(api, Scr::Inbox, now);
+            // back to the message: your reply now sits under it
+            let next = if self.st.find(self.cur).is_some() { Scr::Message } else { Scr::Inbox };
+            self.go(api, next, now);
         }
 
         /// Milliseconds until the next timer is due, `u32::MAX` when none is.
@@ -455,6 +484,7 @@ mod device {
 
     fn main(api: &'static Api) -> i32 {
         api.own_back(true);
+        api.touch_moves(true);
         let mut motor = Motor::new(api);
         let mut app = App {
             st: unsafe { &mut *&raw mut STORE },
@@ -474,6 +504,8 @@ mod device {
             why: "",
             awake: false,
             carry: None,
+            drag: None,
+            unconfirmed: false,
         };
         app.paint(api, api.now());
         loop {
@@ -521,8 +553,40 @@ mod device {
                         app.paint(api, now);
                     }
                 }
+                TOUCH_DOWN if app.scr == Scr::Inbox && app.st.len > 0 => {
+                    // a tap or a drag: decided when the finger moves or lifts
+                    app.drag = Some(Drag { x: ev.x as i32, y: ev.y as i32, step_y: ev.y as i32, moved: false });
+                }
                 TOUCH_DOWN => app.touch(api, ev.x as i32, ev.y as i32, now, &mut motor),
-                TOUCH_UP => app.release(api),
+                TOUCH_MOVE if app.scr == Scr::Inbox => {
+                    if let Some(mut d) = app.drag.take() {
+                        let y = ev.y as i32;
+                        if (y - d.y).abs() > 12 {
+                            d.moved = true;
+                        }
+                        // one card per 46 px of drag; dragging up brings the next message
+                        while d.moved && d.step_y - y >= 46 && app.sel + 1 < app.st.len {
+                            d.step_y -= 46;
+                            app.scroll(api, app.sel + 1, now);
+                        }
+                        while d.moved && y - d.step_y >= 46 && app.sel > 0 {
+                            d.step_y += 46;
+                            app.scroll(api, app.sel - 1, now);
+                        }
+                        if d.moved {
+                            d.step_y = d.step_y.clamp(y - 46, y + 46);
+                        }
+                        app.drag = Some(d);
+                    }
+                }
+                TOUCH_UP => {
+                    if let Some(d) = app.drag.take() {
+                        if !d.moved {
+                            app.touch(api, d.x, d.y, now, &mut motor);
+                        }
+                    }
+                    app.release(api);
+                }
                 CROWN if app.scr == Scr::Inbox && app.st.len > 0 => {
                     let n = (app.sel as i32 + ev.delta.signum() as i32).clamp(0, app.st.len as i32 - 1) as usize;
                     if n != app.sel {

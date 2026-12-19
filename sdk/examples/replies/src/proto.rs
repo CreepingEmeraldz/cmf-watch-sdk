@@ -27,6 +27,8 @@ pub const R_CHUNK: usize = 125;
 pub const FLAG_REPLY: u8 = 1;
 /// Longest suggested reply kept, in bytes.
 pub const SUG_MAX: usize = 22;
+/// Longest reply of yours kept to show under the message, in bytes.
+pub const MINE_MAX: usize = 36;
 /// The chips shown when the phone has sent no suggestions.
 pub const QUICK: [&str; 3] = ["Yes", "On my way", "Can't now"];
 
@@ -37,6 +39,7 @@ pub enum Host<'a> {
     Del { id: u8 },
     Quick { id: u8, text: &'a [u8] },
     Who { id: u8, who: u8 },
+    Mine { id: u8, text: &'a [u8] },
     PicBegin { who: u8, side: u8 },
     PicData { who: u8, off: u16, data: &'a [u8] },
     PicEnd { who: u8 },
@@ -53,6 +56,7 @@ pub fn parse(m: &[u8]) -> Option<Host<'_>> {
         }
         (b'T', 3..) => Some(Host::More { id: m[1], text: &m[2..] }),
         (b'Q', 2..) => Some(Host::Quick { id: m[1], text: &m[2..] }),
+        (b'M', 2..) => Some(Host::Mine { id: m[1], text: &m[2..] }),
         (b'W', 3..) => Some(Host::Who { id: m[1], who: m[2] }),
         (b'V', 3..) => Some(Host::PicBegin { who: m[1], side: m[2] }),
         (b'P', 5..) => Some(Host::PicData { who: m[1], off: u16::from_be_bytes([m[2], m[3]]), data: &m[4..] }),
@@ -105,6 +109,8 @@ pub struct Item {
     app_len: u8,
     title_len: u8,
     text_len: u8,
+    mine_len: u8,
+    mine: [u8; MINE_MAX],
     sug_len: [u8; 3],
     sug: [[u8; SUG_MAX]; 3],
     app: [u8; APP_MAX],
@@ -123,6 +129,8 @@ impl Item {
         app_len: 0,
         title_len: 0,
         text_len: 0,
+        mine_len: 0,
+        mine: [0; MINE_MAX],
         sug_len: [0; 3],
         sug: [[0; SUG_MAX]; 3],
         app: [0; APP_MAX],
@@ -165,6 +173,19 @@ impl Item {
                 self.sug_len[k] = s.len() as u8;
                 k += 1;
             }
+        }
+    }
+
+    /// Your last reply to this message, if you sent one; empty otherwise.
+    pub fn mine(&self) -> &str {
+        core::str::from_utf8(&self.mine[..self.mine_len as usize]).unwrap_or("")
+    }
+    pub fn set_mine(&mut self, t: &[u8]) {
+        let n = clean(&mut self.mine, t);
+        self.mine_len = n;
+        // a cut in the middle of a word is fine, a trailing space is not
+        while self.mine_len > 0 && self.mine[self.mine_len as usize - 1] == b' ' {
+            self.mine_len -= 1;
         }
     }
 
@@ -250,6 +271,14 @@ impl Store {
             Host::Quick { id, text } => match self.find(id) {
                 Some(i) => {
                     self.items[i].set_suggestions(text);
+                    true
+                }
+                None => false,
+            },
+            Host::Mine { id, text } => match self.find(id) {
+                Some(i) => {
+                    self.items[i].set_mine(text);
+                    self.items[i].unread = false;
                     true
                 }
                 None => false,
@@ -358,6 +387,22 @@ mod tests {
         let long = b"Q\x01This suggestion is much too long to keep";
         s.apply(&parse(long).unwrap(), 0);
         assert_eq!(s.items[0].quick(0).len(), SUG_MAX);
+    }
+
+    #[test]
+    fn your_reply_stays_with_the_message() {
+        let mut s = Store::new();
+        s.apply(&parse(&new_msg(1, "dinner?")).unwrap(), 0);
+        assert_eq!(s.items[0].mine(), "");
+        assert!(s.apply(&parse(b"M\x01Yep grabbing it now").unwrap(), 0));
+        assert_eq!((s.items[0].mine(), s.items[0].unread), ("Yep grabbing it now", false));
+        let long = b"M\x01This reply is longer than the thirty-six bytes kept";
+        s.apply(&parse(long).unwrap(), 0);
+        assert_eq!(s.items[0].mine().len(), MINE_MAX);
+        assert!(!s.apply(&parse(b"M\x63Ok").unwrap(), 0));
+        // a new message from the same chat starts the thread over
+        s.apply(&parse(&new_msg(1, "and bread")).unwrap(), 0);
+        assert_eq!(s.items[0].mine(), "");
     }
 
     #[test]

@@ -165,11 +165,11 @@ fn header(api: &Api, left: &str, right: &str, base: i32) {
 
 /// Card rectangles (x, y, w, h): one above the focused card, the focused one, two below. The loader's clock sits in
 /// the top ~62 px of the panel, so nothing starts above y 68.
-pub const SLOTS: [(i32, i32, i32, i32); 4] = [(93, 68, 280, 58), (28, 132, 410, 108), (37, 246, 392, 64), (63, 316, 340, 58)];
+pub const SLOTS: [(i32, i32, i32, i32); 4] = [(88, 64, 290, 60), (14, 128, 438, 142), (37, 276, 392, 60), (63, 342, 340, 56)];
 
 /// Where a card comes from or goes to when the list scrolls: just above the first slot, just below the last.
-const OFF_TOP: (i32, i32, i32, i32) = (133, 64, 200, 56);
-const OFF_BOTTOM: (i32, i32, i32, i32) = (88, 384, 290, 56);
+const OFF_TOP: (i32, i32, i32, i32) = (133, 58, 200, 56);
+const OFF_BOTTOM: (i32, i32, i32, i32) = (88, 404, 290, 56);
 pub const SCROLL_MS: u32 = 130;
 
 /// The list item shown in `slot` when `sel` is focused.
@@ -194,29 +194,29 @@ fn card(api: &Api, it: &Item, (x, y, w, h): (i32, i32, i32, i32), focus: bool, n
     let b = if focus { 2 } else { 1 };
     rrect(&mut s, x, y, w, h, 28, edge, BG);
     rrect(&mut s, x + b, y + b, w - 2 * b, h - 2 * b, 28 - b, face, edge);
-    let r = if focus { 23 } else { 19 };
-    let cy = y + h / 2;
+    let r = if focus { 26 } else { 20 };
+    // the focused card has the picture beside the name and the text across its full width below
+    let cy = if focus { y + 40 } else { y + h / 2 };
     avatar(api, x + 18 + r, cy, r, it, face);
     let tx = x + 18 + 2 * r + 12;
     let right = x + w - 20;
     let time = age_short(it.age_min(now));
-    let tw = F14.width(time.as_str());
-    let name_f = if focus { &F22 } else { &F18 };
-    let name_base = if focus { y + 31 } else { y + 28 };
+    let tw = F18.width(time.as_str());
+    let name_f = if focus { &F26 } else { &F22 };
+    let name_base = if focus { y + 37 } else { y + 27 };
     let dot = if it.unread { 18 } else { 0 };
     let name_w = right - tx - tw - 10 - dot;
-    let nw = F22.width(it.title()).min(name_w).max(0);
-    let nw = if focus { nw } else { F18.width(it.title()).min(name_w) };
+    let nw = name_f.width(it.title()).min(name_w).max(0);
     font::draw_fit(api, name_f, tx, name_base, it.title(), name_w, TEXT, face);
     if it.unread {
         disc(&mut s, tx + nw + 12, name_base - cap(name_f) / 2, 4, ACC, face);
     }
-    font::draw_right(api, &F14, right, name_base - 1, time.as_str(), DIM, face);
+    font::draw_right(api, &F18, right, name_base - 1, time.as_str(), DIM, face);
     if focus {
-        font::draw_fit(api, &F14, tx, y + 51, it.app(), right - tx, DIM, face);
-        font::draw_wrapped(api, &F18, tx, y + 75, 22, it.text(), right - tx, 2, false, BODY, face);
+        font::draw_fit(api, &F18, tx, y + 62, it.app(), right - tx, DIM, face);
+        font::draw_wrapped(api, &F22, x + 24, y + 96, 27, it.text(), right + 8 - x - 24, 2, false, BODY, face);
     } else {
-        font::draw_fit(api, &F14, tx, y + 50, it.text(), right - tx, DIM, face);
+        font::draw_fit(api, &F18, tx, y + 51, it.text(), right - tx, DIM, face);
     }
 }
 
@@ -225,8 +225,8 @@ pub fn inbox(api: &Api, st: &Store, sel: usize, now: u32, status: &str, _hint: &
     unsafe { GLIDING = false };
     clear(api);
     if st.len == 0 {
-        font::draw_centre(api, &F22, 233, 232, "No messages", TEXT, BG);
-        font::draw_wrapped(api, &F14, 83, 262, 20, status, 300, 3, true, DIM, BG);
+        font::draw_centre(api, &F26, 233, 222, "No messages", TEXT, BG);
+        font::draw_wrapped(api, &F18, 63, 262, 26, status, 340, 3, true, DIM, BG);
         return;
     }
     for (slot, &rect) in SLOTS.iter().enumerate() {
@@ -240,7 +240,7 @@ pub fn inbox(api: &Api, st: &Store, sel: usize, now: u32, status: &str, _hint: &
 fn count_line(api: &Api, st: &Store) {
     let n = st.unread();
     let count = if n == 0 { Line::new().s("ALL READ") } else { Line::new().num(n as u32).s(" NEW") };
-    header(api, "REPLIES", count.as_str(), 408);
+    header(api, "REPLIES", count.as_str(), 418);
 }
 
 fn lerp(a: i32, b: i32, t: i32) -> i32 {
@@ -298,17 +298,30 @@ pub struct MsgLayout {
     /// Reply pill, and the dismiss disc beside it as (x, y, d); both on the row at `y`.
     pub reply: (i32, i32, i32, i32),
     pub dismiss: (i32, i32, i32),
+    /// Your last reply, as a bubble under the message (x, y, w, h); None when there is none.
+    pub mine: Option<(i32, i32, i32, i32)>,
     pub repliable: bool,
 }
 
-pub const BUBBLE_Y: i32 = 146;
+pub const BUBBLE_Y: i32 = 144;
 
 pub fn msg_layout(it: &Item) -> MsgLayout {
     let mut r = [(0u16, 0u16); 3];
-    let (lines, _) = F18.wrap(it.text(), 324, &mut r);
+    let has_mine = !it.mine().is_empty();
+    let cap_lines = if has_mine { 2 } else { 3 };
+    let (lines, _) = F22.wrap(it.text(), 324, &mut r[..cap_lines]);
     let lines = lines.max(1);
-    let bubble_h = 28 + lines as i32 * 24;
-    let chips_y = BUBBLE_Y + bubble_h + 12;
+    let bubble_h = 26 + lines as i32 * 27;
+    let mut below = BUBBLE_Y + bubble_h;
+    let mine = if has_mine {
+        let w = (F18.width(it.mine()) + 36).clamp(120, 300);
+        let m = (413 - w, below + 6, w, 40);
+        below += 6 + 40;
+        Some(m)
+    } else {
+        None
+    };
+    let chips_y = below + 10;
     let rep = it.repliable();
     let mut chips = [(0, 0); 3];
     let mut y = chips_y;
@@ -317,12 +330,12 @@ pub fn msg_layout(it: &Item) -> MsgLayout {
         let mut n = it.quick_n();
         let mut w = [0i32; 3];
         for i in 0..n {
-            w[i] = F18.width(it.quick(i)) + 36;
+            w[i] = F18.width(it.quick(i)) + 28;
         }
-        while n > 1 && w[..n].iter().sum::<i32>() + 8 * (n as i32 - 1) > 330 {
+        while n > 1 && w[..n].iter().sum::<i32>() + 8 * (n as i32 - 1) > 340 {
             n -= 1;
         }
-        w[0] = w[0].min(330);
+        w[0] = w[0].min(340);
         let total: i32 = w[..n].iter().sum::<i32>() + 8 * (n as i32 - 1);
         let mut x = 233 - total / 2;
         for i in 0..n {
@@ -338,7 +351,7 @@ pub fn msg_layout(it: &Item) -> MsgLayout {
     } else {
         ((83, y, 300, 56), (0, 0, 0))
     };
-    MsgLayout { bubble_h, lines, chips_y, chips, n_chips: if rep { chips.iter().filter(|c| c.1 > 0).count() } else { 0 }, reply, dismiss, repliable: rep }
+    MsgLayout { mine, bubble_h, lines, chips_y, chips, n_chips: if rep { chips.iter().filter(|c| c.1 > 0).count() } else { 0 }, reply, dismiss, repliable: rep }
 }
 
 fn inside(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
@@ -392,14 +405,18 @@ pub fn message(api: &Api, it: &Item, now: u32) {
     clear(api);
     let mut s = api;
     avatar(api, 233, 58, 26, it, BG);
-    let tw = F22.width(it.title()).min(300);
-    font::draw_fit(api, &F22, 233 - tw / 2, 112, it.title(), 300, TEXT, BG);
+    let tw = F26.width(it.title()).min(300);
+    font::draw_fit(api, &F26, 233 - tw / 2, 114, it.title(), 300, TEXT, BG);
     let m = age_short(it.age_min(now));
     let meta = if it.age_min(now) == 0 { Line::new().s(it.app()).s(" - now") } else { Line::new().s(it.app()).s(" - ").s(m.as_str()).s(" ago") };
-    font::draw_centre(api, &F14, 233, 132, meta.as_str(), DIM, BG);
+    font::draw_centre(api, &F18, 233, 136, meta.as_str(), DIM, BG);
     let l = msg_layout(it);
     rrect(&mut s, 53, BUBBLE_Y, 360, l.bubble_h, 24, FOCUS, BG);
-    font::draw_wrapped(api, &F18, 71, BUBBLE_Y + 14 + 18, 24, it.text(), 324, 3, false, TEXT, FOCUS);
+    font::draw_wrapped(api, &F22, 71, BUBBLE_Y + 13 + 21, 27, it.text(), 324, if l.mine.is_some() { 2 } else { 3 }, false, TEXT, FOCUS);
+    if let Some((mx, my, mw, mh)) = l.mine {
+        rrect(&mut s, mx, my, mw, mh, 20, ACC, BG);
+        font::draw_fit(api, &F18, mx + 18, my + mh / 2 + cap(&F18) / 2, it.mine(), mw - 36, ON_ACC, ACC);
+    }
     if l.repliable {
         for i in 0..l.n_chips {
             let (x, w) = l.chips[i];
@@ -542,7 +559,7 @@ pub fn sending(api: &Api) {
     font::draw_centre(api, &F14, 233, 276, "through your phone", DIM, BG);
 }
 
-pub fn sent(api: &Api, to: &str, app: &str, text: &str) {
+pub fn sent(api: &Api, to: &str, app: &str, text: &str, unconfirmed: bool) {
     clear(api);
     let mut s = api;
     disc(&mut s, 233, 148, 70, ACC, BG);
@@ -553,10 +570,14 @@ pub fn sent(api: &Api, to: &str, app: &str, text: &str) {
         disc(&mut s, x, y, 4, ACC, ACC);
     }
     font::draw_centre(api, &F26, 233, 262, "Sent", TEXT, BG);
-    let l = Line::new().s("to ").s(to);
-    let l = if app.is_empty() { l } else { l.s(" on ").s(app) };
-    let w = F18.width(l.as_str()).min(300);
-    font::draw_fit(api, &F18, 233 - w / 2, 292, l.as_str(), 300, DIM, BG);
+    if unconfirmed {
+        font::draw_centre(api, &F18, 233, 292, "Not confirmed by the app", AMBER, BG);
+    } else {
+        let l = Line::new().s("to ").s(to);
+        let l = if app.is_empty() { l } else { l.s(" on ").s(app) };
+        let w = F18.width(l.as_str()).min(300);
+        font::draw_fit(api, &F18, 233 - w / 2, 292, l.as_str(), 300, DIM, BG);
+    }
     rrect(&mut s, 83, 318, 300, 62, 22, FIELD, BG);
     font::draw_wrapped(api, &F18, 101, 318 + 20 + 13, 22, text, 264, 2, true, BODY, FIELD);
 }
