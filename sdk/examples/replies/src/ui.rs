@@ -165,7 +165,7 @@ fn header(api: &Api, left: &str, right: &str, base: i32) {
 
 /// Card rectangles (x, y, w, h): one above the focused card, the focused one, two below. The loader's clock sits in
 /// the top ~62 px of the panel, so nothing starts above y 68.
-pub const SLOTS: [(i32, i32, i32, i32); 4] = [(88, 64, 290, 60), (14, 128, 438, 142), (37, 276, 392, 60), (63, 342, 340, 56)];
+pub const SLOTS: [(i32, i32, i32, i32); 4] = [(88, 64, 290, 60), (22, 128, 422, 142), (37, 276, 392, 60), (63, 342, 340, 56)];
 
 /// Where a card comes from or goes to when the list scrolls: just above the first slot, just below the last.
 const OFF_TOP: (i32, i32, i32, i32) = (133, 58, 200, 56);
@@ -300,6 +300,10 @@ pub struct MsgLayout {
     pub dismiss: (i32, i32, i32),
     /// Your last reply, as a bubble under the message (x, y, w, h); None when there is none.
     pub mine: Option<(i32, i32, i32, i32)>,
+    /// The reply before it, above it.
+    pub before: Option<(i32, i32, i32, i32)>,
+    /// The message is cut short here; a tap on it opens the full text.
+    pub cut: bool,
     pub repliable: bool,
 }
 
@@ -308,19 +312,21 @@ pub const BUBBLE_Y: i32 = 144;
 pub fn msg_layout(it: &Item) -> MsgLayout {
     let mut r = [(0u16, 0u16); 3];
     let has_mine = !it.mine().is_empty();
+    let has_before = has_mine && !it.mine_before().is_empty();
     let cap_lines = if has_mine { 2 } else { 3 };
-    let (lines, _) = F22.wrap(it.text(), 324, &mut r[..cap_lines]);
+    let (lines, cut) = F22.wrap(it.text(), 324, &mut r[..cap_lines]);
     let lines = lines.max(1);
     let bubble_h = 26 + lines as i32 * 27;
     let mut below = BUBBLE_Y + bubble_h;
-    let mine = if has_mine {
-        let w = (F18.width(it.mine()) + 36).clamp(120, 300);
-        let m = (413 - w, below + 6, w, 40);
-        below += 6 + 40;
-        Some(m)
-    } else {
-        None
+    let mh = if has_before { 34 } else { 40 };
+    let mut place = |t: &str, below: &mut i32| {
+        let w = (F18.width(t) + 36).clamp(120, 300);
+        let m = (413 - w, *below + 6, w, mh);
+        *below += 6 + mh;
+        m
     };
+    let before = if has_before { Some(place(it.mine_before(), &mut below)) } else { None };
+    let mine = if has_mine { Some(place(it.mine(), &mut below)) } else { None };
     let chips_y = below + 10;
     let rep = it.repliable();
     let mut chips = [(0, 0); 3];
@@ -346,12 +352,15 @@ pub fn msg_layout(it: &Item) -> MsgLayout {
     } else {
         y += 20;
     }
-    let (reply, dismiss) = if rep {
+    let (reply, dismiss) = if rep && has_mine {
+        // lower on the panel, where the round edge is closer: a narrower row, tucked up under the chips
+        ((97, y - 8, 220, 52), (325, y - 8, 52))
+    } else if rep {
         ((53, y, 290, 60), (353, y, 60))
     } else {
         ((83, y, 300, 56), (0, 0, 0))
     };
-    MsgLayout { mine, bubble_h, lines, chips_y, chips, n_chips: if rep { chips.iter().filter(|c| c.1 > 0).count() } else { 0 }, reply, dismiss, repliable: rep }
+    MsgLayout { mine, before, cut, bubble_h, lines, chips_y, chips, n_chips: if rep { chips.iter().filter(|c| c.1 > 0).count() } else { 0 }, reply, dismiss, repliable: rep }
 }
 
 fn inside(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
@@ -359,12 +368,16 @@ fn inside(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
 }
 
 pub enum MsgHit {
+    Read,
     Quick(usize),
     Reply,
     Dismiss,
 }
 
 pub fn msg_hit(l: &MsgLayout, x: i32, y: i32) -> Option<MsgHit> {
+    if l.cut && inside(x, y, (53, BUBBLE_Y, 360, l.bubble_h)) {
+        return Some(MsgHit::Read);
+    }
     if l.repliable {
         for i in 0..l.n_chips {
             if inside(x, y, (l.chips[i].0, l.chips_y, l.chips[i].1, 42)) {
@@ -413,6 +426,10 @@ pub fn message(api: &Api, it: &Item, now: u32) {
     let l = msg_layout(it);
     rrect(&mut s, 53, BUBBLE_Y, 360, l.bubble_h, 24, FOCUS, BG);
     font::draw_wrapped(api, &F22, 71, BUBBLE_Y + 13 + 21, 27, it.text(), 324, if l.mine.is_some() { 2 } else { 3 }, false, TEXT, FOCUS);
+    if let Some((mx, my, mw, mh)) = l.before {
+        pill(api, (mx, my, mw, mh), BG, Some(ACC));
+        font::draw_fit(api, &F18, mx + 18, my + mh / 2 + cap(&F18) / 2, it.mine_before(), mw - 36, TEXT, BG);
+    }
     if let Some((mx, my, mw, mh)) = l.mine {
         rrect(&mut s, mx, my, mw, mh, 20, ACC, BG);
         font::draw_fit(api, &F18, mx + 18, my + mh / 2 + cap(&F18) / 2, it.mine(), mw - 36, ON_ACC, ACC);
@@ -437,6 +454,51 @@ pub fn message(api: &Api, it: &Item, now: u32) {
         let (x, y, w, h) = l.reply;
         pill(api, l.reply, BG, Some(Rgb(58, 58, 66)));
         font::draw_centre(api, &F18, x + w / 2, y + h / 2 + cap(&F18) / 2, "Dismiss", TEXT, BG);
+    }
+}
+
+// ---------------------------------------------------------------- reading a long message
+
+pub const READ_ROWS: usize = 7;
+pub const READ_REPLY: (i32, i32, i32, i32) = (103, 368, 260, 52);
+const READ_MAX: usize = 16;
+
+/// How many lines the whole message takes.
+pub fn read_total(it: &Item) -> usize {
+    let mut r = [(0u16, 0u16); READ_MAX];
+    F22.wrap(it.text(), 324, &mut r).0
+}
+
+pub fn read_hit(x: i32, y: i32) -> bool {
+    inside(x, y, READ_REPLY)
+}
+
+/// The whole message, `READ_ROWS` lines at a time starting at line `off`.
+pub fn read(api: &Api, it: &Item, off: usize) {
+    clear(api);
+    let mut s = api;
+    let tw = F22.width(it.title()).min(240);
+    font::draw_fit(api, &F22, 233 - tw / 2, 96, it.title(), 240, TEXT, BG);
+    let mut r = [(0u16, 0u16); READ_MAX];
+    let (n, _) = F22.wrap(it.text(), 324, &mut r);
+    rrect(&mut s, 53, 112, 360, 26 + READ_ROWS as i32 * 27, 24, FOCUS, BG);
+    let text = it.text();
+    for k in 0..READ_ROWS {
+        let Some(&(a, b)) = r[..n].get(off + k) else { break };
+        font::draw(api, &F22, 71, 112 + 13 + 21 + k as i32 * 27, text[a as usize..b as usize].trim_end(), TEXT, FOCUS);
+    }
+    if n > READ_ROWS {
+        // a thin scroll bar down the right edge of the card
+        let track = READ_ROWS as i32 * 27 + 2;
+        let th = (track * READ_ROWS as i32 / n as i32).max(16);
+        let ty = 123 + (track - th) * off as i32 / (n - READ_ROWS) as i32;
+        rrect(&mut s, 402, ty, 4, th, 2, ACC, FOCUS);
+        font::draw_centre(api, &F18, 233, 352, "Crown or drag to scroll", DIM, BG);
+    }
+    let (x, y, w, h) = READ_REPLY;
+    if it.repliable() {
+        pill(api, READ_REPLY, ACC, None);
+        font::draw_centre(api, &F22, x + w / 2, y + h / 2 + cap(&F22) / 2, "Reply", ON_ACC, ACC);
     }
 }
 

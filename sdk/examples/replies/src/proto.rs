@@ -111,6 +111,8 @@ pub struct Item {
     text_len: u8,
     mine_len: u8,
     mine: [u8; MINE_MAX],
+    mine2_len: u8,
+    mine2: [u8; MINE_MAX],
     sug_len: [u8; 3],
     sug: [[u8; SUG_MAX]; 3],
     app: [u8; APP_MAX],
@@ -131,6 +133,8 @@ impl Item {
         text_len: 0,
         mine_len: 0,
         mine: [0; MINE_MAX],
+        mine2_len: 0,
+        mine2: [0; MINE_MAX],
         sug_len: [0; 3],
         sug: [[0; SUG_MAX]; 3],
         app: [0; APP_MAX],
@@ -180,13 +184,30 @@ impl Item {
     pub fn mine(&self) -> &str {
         core::str::from_utf8(&self.mine[..self.mine_len as usize]).unwrap_or("")
     }
+    /// The reply before your last one, kept so a second reply doesn't wipe the first.
+    pub fn mine_before(&self) -> &str {
+        core::str::from_utf8(&self.mine2[..self.mine2_len as usize]).unwrap_or("")
+    }
+    /// Records a reply: the previous one moves back a place, and the same text again changes nothing.
     pub fn set_mine(&mut self, t: &[u8]) {
-        let n = clean(&mut self.mine, t);
-        self.mine_len = n;
+        let mut tmp = [0u8; MINE_MAX];
+        let mut n = clean(&mut tmp, t) as usize;
         // a cut in the middle of a word is fine, a trailing space is not
-        while self.mine_len > 0 && self.mine[self.mine_len as usize - 1] == b' ' {
-            self.mine_len -= 1;
+        while n > 0 && tmp[n - 1] == b' ' {
+            n -= 1;
         }
+        if n == 0 {
+            self.mine_len = 0;
+            self.mine2_len = 0;
+            return;
+        }
+        if self.mine_len as usize == n && self.mine[..n] == tmp[..n] {
+            return;
+        }
+        self.mine2 = self.mine;
+        self.mine2_len = self.mine_len;
+        self.mine = tmp;
+        self.mine_len = n as u8;
     }
 
     pub fn repliable(&self) -> bool {
@@ -396,13 +417,18 @@ mod tests {
         assert_eq!(s.items[0].mine(), "");
         assert!(s.apply(&parse(b"M\x01Yep grabbing it now").unwrap(), 0));
         assert_eq!((s.items[0].mine(), s.items[0].unread), ("Yep grabbing it now", false));
+        // the same text again changes nothing; a second reply keeps the first
+        s.apply(&parse(b"M\x01Yep grabbing it now").unwrap(), 0);
+        assert_eq!(s.items[0].mine_before(), "");
+        s.apply(&parse(b"M\x01And bread").unwrap(), 0);
+        assert_eq!((s.items[0].mine(), s.items[0].mine_before()), ("And bread", "Yep grabbing it now"));
         let long = b"M\x01This reply is longer than the thirty-six bytes kept";
         s.apply(&parse(long).unwrap(), 0);
         assert_eq!(s.items[0].mine().len(), MINE_MAX);
         assert!(!s.apply(&parse(b"M\x63Ok").unwrap(), 0));
         // a new message from the same chat starts the thread over
         s.apply(&parse(&new_msg(1, "and bread")).unwrap(), 0);
-        assert_eq!(s.items[0].mine(), "");
+        assert_eq!((s.items[0].mine(), s.items[0].mine_before()), ("", ""));
     }
 
     #[test]

@@ -44,6 +44,7 @@ mod device {
     enum Scr {
         Inbox,
         Message,
+        Read,
         Keys,
         Sending,
         Sent,
@@ -84,6 +85,8 @@ mod device {
         drag: Option<Drag>,
         /// The phone handed the reply to the app but saw no sign that the app sent it.
         unconfirmed: bool,
+        /// First visible line when reading a long message.
+        read_off: usize,
     }
 
     impl App {
@@ -117,6 +120,16 @@ mod device {
                         return self.paint(api, now);
                     }
                 },
+                Scr::Read => match self.item_index() {
+                    Some(i) => {
+                        self.read_off = self.read_off.min(self.read_max());
+                        ui::read(api, &self.st.items[i], self.read_off);
+                    }
+                    None => {
+                        self.scr = Scr::Inbox;
+                        return self.paint(api, now);
+                    }
+                },
                 Scr::Keys => {
                     let mut k = [Key { x: 0, y: 0, w: 0, h: 0, kind: Kind::Space }; MAX_KEYS];
                     let n = self.keys(&mut k);
@@ -138,7 +151,7 @@ mod device {
                 }
                 Scr::Failed => ui::failed(api, self.why),
             }
-            if matches!(self.scr, Scr::Message | Scr::Keys | Scr::Failed) {
+            if matches!(self.scr, Scr::Message | Scr::Read | Scr::Keys | Scr::Failed) {
                 ui::back_btn(api);
             }
             api.show();
@@ -242,7 +255,7 @@ mod device {
                 }
             }
             self.sel = self.sel.min(self.st.len.saturating_sub(1));
-            dirty && matches!(self.scr, Scr::Inbox | Scr::Message)
+            dirty && matches!(self.scr, Scr::Inbox | Scr::Message | Scr::Read)
         }
 
         /// The text of quick-reply chip `q` on the message being answered.
@@ -274,6 +287,19 @@ mod device {
             } else {
                 self.why = if rc == -107 { "Your phone isn't connected to the Watch Replies app." } else { "The watch couldn't hand it to your phone." };
                 self.go(api, Scr::Failed, now);
+            }
+        }
+
+        fn read_max(&self) -> usize {
+            self.item_index().map_or(0, |i| ui::read_total(&self.st.items[i]).saturating_sub(ui::READ_ROWS))
+        }
+
+        /// Moves the reading view to line `to` (kept within the text); repaints only when it changed.
+        fn read_to(&mut self, api: &Api, to: i32, now: u32) {
+            let to = to.clamp(0, self.read_max() as i32) as usize;
+            if to != self.read_off {
+                self.read_off = to;
+                self.paint(api, now);
             }
         }
 
@@ -346,7 +372,7 @@ mod device {
         }
 
         fn touch(&mut self, api: &Api, x: i32, y: i32, now: u32, motor: &mut Motor) {
-            if matches!(self.scr, Scr::Message | Scr::Keys | Scr::Failed) && ui::in_rect(x, y, ui::BACK) {
+            if matches!(self.scr, Scr::Message | Scr::Read | Scr::Keys | Scr::Failed) && ui::in_rect(x, y, ui::BACK) {
                 motor.play(haptic::TICK);
                 self.back(api, now);
                 return;
@@ -373,6 +399,11 @@ mod device {
                     let Some(i) = self.item_index() else { return };
                     let l = ui::msg_layout(&self.st.items[i]);
                     match ui::msg_hit(&l, x, y) {
+                        Some(MsgHit::Read) => {
+                            motor.play(haptic::TICK);
+                            self.read_off = 0;
+                            self.go(api, Scr::Read, now);
+                        }
                         Some(MsgHit::Quick(q)) => {
                             motor.play(haptic::TICK);
                             self.quick = Some(q);
@@ -390,6 +421,12 @@ mod device {
                             self.go(api, Scr::Inbox, now);
                         }
                         None => {}
+                    }
+                }
+                Scr::Read => {
+                    if ui::read_hit(x, y) && self.item_index().is_some_and(|i| self.st.items[i].repliable()) {
+                        motor.play(haptic::TICK);
+                        self.open_keys(api, now);
                     }
                 }
                 Scr::Keys => {
@@ -428,6 +465,7 @@ mod device {
             match self.scr {
                 Scr::Inbox => return true,
                 Scr::Message | Scr::Failed => self.go(api, Scr::Inbox, now),
+                Scr::Read => self.go(api, Scr::Message, now),
                 Scr::Keys => self.go(api, Scr::Message, now),
                 Scr::Sending => self.go(api, Scr::Message, now),
                 Scr::Sent => self.finish_sent(api, now),
@@ -506,6 +544,7 @@ mod device {
             carry: None,
             drag: None,
             unconfirmed: false,
+            read_off: 0,
         };
         app.paint(api, api.now());
         loop {
@@ -552,6 +591,27 @@ mod device {
                     if app.drain(api, now, &mut motor) {
                         app.paint(api, now);
                     }
+                }
+                TOUCH_DOWN if app.scr == Scr::Read => {
+                    app.drag = Some(Drag { x: ev.x as i32, y: ev.y as i32, step_y: ev.y as i32, moved: false });
+                }
+                TOUCH_MOVE if app.scr == Scr::Read => {
+                    if let Some(mut d) = app.drag.take() {
+                        let y = ev.y as i32;
+                        if (y - d.y).abs() > 12 {
+                            d.moved = true;
+                        }
+                        // one line per 27 px; dragging up reads further down
+                        while d.moved && (d.step_y - y).abs() >= 27 {
+                            let up = d.step_y > y;
+                            d.step_y += if up { -27 } else { 27 };
+                            app.read_to(api, app.read_off as i32 + if up { 1 } else { -1 }, now);
+                        }
+                        app.drag = Some(d);
+                    }
+                }
+                CROWN if app.scr == Scr::Read => {
+                    app.read_to(api, app.read_off as i32 + ev.delta.signum() as i32, now);
                 }
                 TOUCH_DOWN if app.scr == Scr::Inbox && app.st.len > 0 => {
                     // a tap or a drag: decided when the finger moves or lifts
