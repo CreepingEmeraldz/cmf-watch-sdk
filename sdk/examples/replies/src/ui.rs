@@ -112,18 +112,24 @@ fn tracked_width(f: &Font, s: &str, track: i32) -> i32 {
     f.width(s) + track * s.len() as i32
 }
 
-fn header(api: &Api, left: &str, right: &str) {
+fn header(api: &Api, left: &str, right: &str, base: i32) {
     let gap = if right.is_empty() { 0 } else { 14 };
     let w = tracked_width(&F14, left, 2) + gap + tracked_width(&F14, right, 2);
     let x = 233 - w / 2;
-    let a = tracked(api, &F14, x, 36, left, 2, DIM, BG);
-    tracked(api, &F14, x + a + gap, 36, right, 2, ACC, BG);
+    let a = tracked(api, &F14, x, base, left, 2, DIM, BG);
+    tracked(api, &F14, x + a + gap, base, right, 2, ACC, BG);
 }
 
 // ---------------------------------------------------------------- inbox
 
-/// Card rectangles (x, y, w, h): one above the focused card, the focused one, two below.
-pub const SLOTS: [(i32, i32, i32, i32); 4] = [(93, 50, 280, 66), (28, 126, 410, 110), (37, 246, 392, 66), (63, 322, 340, 62)];
+/// Card rectangles (x, y, w, h): one above the focused card, the focused one, two below. The loader's clock sits in
+/// the top ~62 px of the panel, so nothing starts above y 68.
+pub const SLOTS: [(i32, i32, i32, i32); 4] = [(93, 68, 280, 58), (28, 132, 410, 108), (37, 246, 392, 64), (63, 316, 340, 58)];
+
+/// Where a card comes from or goes to when the list scrolls: just above the first slot, just below the last.
+const OFF_TOP: (i32, i32, i32, i32) = (133, 64, 200, 56);
+const OFF_BOTTOM: (i32, i32, i32, i32) = (88, 384, 290, 56);
+pub const SCROLL_MS: u32 = 130;
 
 /// The list item shown in `slot` when `sel` is focused.
 pub fn slot_item(sel: usize, slot: usize, len: usize) -> Option<usize> {
@@ -173,27 +179,69 @@ fn card(api: &Api, it: &Item, (x, y, w, h): (i32, i32, i32, i32), focus: bool, n
     }
 }
 
-/// `status` is what the header says: how many are new, or why there is nothing yet.
-pub fn inbox(api: &Api, st: &Store, sel: usize, now: u32, status: &str, hint: &str) {
+/// `status` is why there is nothing yet. The count sits under the cards, clear of the clock.
+pub fn inbox(api: &Api, st: &Store, sel: usize, now: u32, status: &str, _hint: &str) {
     clear(api);
     if st.len == 0 {
-        header(api, "REPLIES", "");
         font::draw_centre(api, &F22, 233, 232, "No messages", TEXT, BG);
         font::draw_wrapped(api, &F14, 83, 262, 20, status, 300, 3, true, DIM, BG);
         return;
     }
-    let n = st.unread();
-    let mut count = Line::new().num(n as u32).s(" NEW");
-    if n == 0 {
-        count = Line::new().s("ALL READ");
-    }
-    header(api, "REPLIES", count.as_str());
     for (slot, &rect) in SLOTS.iter().enumerate() {
         if let Some(i) = slot_item(sel, slot, st.len) {
             card(api, &st.items[i], rect, slot == 1, now);
         }
     }
-    font::draw_centre(api, &F14, 233, 408, hint, DIM, BG);
+    count_line(api, st);
+}
+
+fn count_line(api: &Api, st: &Store) {
+    let n = st.unread();
+    let count = if n == 0 { Line::new().s("ALL READ") } else { Line::new().num(n as u32).s(" NEW") };
+    header(api, "REPLIES", count.as_str(), 408);
+}
+
+fn lerp(a: i32, b: i32, t: i32) -> i32 {
+    a + (b - a) * t / 256
+}
+
+fn mix(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32), t: i32) -> (i32, i32, i32, i32) {
+    (lerp(a.0, b.0, t), lerp(a.1, b.1, t), lerp(a.2, b.2, t), lerp(a.3, b.3, t))
+}
+
+/// Slot `k` as a rectangle, -1 = just above the list, 4 = just below it.
+fn slot_rect(k: i32) -> (i32, i32, i32, i32) {
+    match k {
+        -1 => OFF_TOP,
+        4 => OFF_BOTTOM,
+        _ => SLOTS[k as usize],
+    }
+}
+
+/// One frame of the list scrolling from `from` to `to` (one step either way), `t` 0..=256 of the way (ease-out).
+/// Every card glides from its slot to the next and takes on the focused look on the way into the middle slot.
+pub fn inbox_frame(api: &Api, st: &Store, from: usize, to: usize, t: i32, now: u32) {
+    let t = 256 - (256 - t) * (256 - t) / 256;
+    let down = to > from;
+    clear(api);
+    // slots -1..=4 of the list as it stood at `from`
+    for k in -1..=4i32 {
+        let dest = if down { k - 1 } else { k + 1 };
+        if !(-1..=4).contains(&dest) || (down && k < 0) || (!down && k > 3) {
+            continue;
+        }
+        let idx = from as i32 + k - 1;
+        if idx < 0 || idx >= st.len as i32 {
+            continue;
+        }
+        let rect = mix(slot_rect(k), slot_rect(dest), t);
+        let focus = if t >= 128 { dest == 1 } else { k == 1 };
+        // a card leaving at the top is gone before it reaches the clock (and one leaving at the bottom, before the edge)
+        if (dest == -1 || dest == 4) && t > 150 {
+            continue;
+        }
+        card(api, &st.items[idx as usize], rect, focus, now);
+    }
 }
 
 // ---------------------------------------------------------------- message
@@ -456,6 +504,17 @@ pub fn sent(api: &Api, to: &str, app: &str, text: &str) {
     font::draw_fit(api, &F18, 233 - w / 2, 292, l.as_str(), 300, DIM, BG);
     rrect(&mut s, 83, 318, 300, 62, 22, FIELD, BG);
     font::draw_wrapped(api, &F18, 101, 318 + 20 + 13, 22, text, 264, 2, true, BODY, FIELD);
+}
+
+/// The round back button at the top left, beside the clock. On the watch face's page the crown and the right swipe
+/// belong to the watch, so the app needs its own way back. The hit area is larger than the disc.
+pub const BACK: (i32, i32, i32, i32) = (36, 78, 56, 56);
+
+pub fn back_btn(api: &Api) {
+    let mut s = api;
+    disc(&mut s, 64, 106, 19, KEY, BG);
+    line(&mut s, 69, 97, 59, 106, 3, TEXT, KEY);
+    line(&mut s, 59, 106, 69, 115, 3, TEXT, KEY);
 }
 
 pub const RETRY: (i32, i32, i32, i32) = (83, 336, 190, 54);

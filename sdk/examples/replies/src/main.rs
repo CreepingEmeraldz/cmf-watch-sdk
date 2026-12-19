@@ -21,11 +21,12 @@ mod device {
     use crate::kbd::{self, Chip, Draft, Key, Kind, Layer, MAX_KEYS};
     use crate::proto::{self, Host, Store};
     use crate::ui::{self, MsgHit, QUICK};
-    use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
+    use cmf_wp2_app::{Api, BUTTON, CROWN, Event, MESSAGE, PAUSE, RESUME, TOUCH_DOWN, TOUCH_UP};
     use cmf_wp2_ui::haptic::{self, Motor};
 
     cmf_wp2_app::entry!(main);
     cmf_wp2_app::app_icon!();
+    cmf_wp2_app::app_features!(cmf_wp2_app::PAGE);
 
     static mut STORE: Store = Store::new();
     static mut DRAFT: Draft = Draft::new();
@@ -68,6 +69,8 @@ mod device {
         quick: Option<usize>,
         why: &'static str,
         awake: bool,
+        /// An event that came in while the list was scrolling: handled right after it.
+        carry: Option<Event>,
     }
 
     impl App {
@@ -122,6 +125,9 @@ mod device {
                 }
                 Scr::Failed => ui::failed(api, self.why),
             }
+            if matches!(self.scr, Scr::Message | Scr::Keys | Scr::Failed) {
+                ui::back_btn(api);
+            }
             api.show();
         }
 
@@ -145,6 +151,27 @@ mod device {
             ui::chips(api, &sug[..m]);
         }
 
+        /// Glides the inbox one card up or down. Time-based: if the watch is slow the glide is just shorter, never
+        /// later. Another event arriving ends it at once and is handled next.
+        fn scroll(&mut self, api: &Api, to: usize, now: u32) {
+            let from = self.sel;
+            self.sel = to;
+            let start = api.now();
+            loop {
+                let el = api.now().wrapping_sub(start);
+                if el >= ui::SCROLL_MS {
+                    break;
+                }
+                ui::inbox_frame(api, self.st, from, to, (el * 256 / ui::SCROLL_MS) as i32, now);
+                api.show();
+                if let Some(e) = api.event(0) {
+                    self.carry = Some(e);
+                    break;
+                }
+            }
+            self.paint(api, api.now());
+        }
+
         fn alpha_layer(&self) -> Layer {
             if self.d.needs_cap() { Layer::Upper } else { Layer::Lower }
         }
@@ -157,7 +184,9 @@ mod device {
             let mut b = [0u8; 2];
             let ok = api.send(proto::hello(&mut b)) == 0;
             self.tries = self.tries.saturating_add(1);
-            self.hello_at = Some(now.wrapping_add(if ok { HELLO_MS } else { 3000 }));
+            // a phone that stays quiet (the app runs behind the watch face as a page) is asked less and less often
+            let gap = if self.tries >= 8 { 15000 } else if ok { HELLO_MS } else { 3000 };
+            self.hello_at = Some(now.wrapping_add(gap));
         }
 
         /// Takes in everything the phone has sent. Returns true when the screen needs a repaint.
@@ -288,6 +317,11 @@ mod device {
         }
 
         fn touch(&mut self, api: &Api, x: i32, y: i32, now: u32, motor: &mut Motor) {
+            if matches!(self.scr, Scr::Message | Scr::Keys | Scr::Failed) && ui::in_rect(x, y, ui::BACK) {
+                motor.play(haptic::TICK);
+                self.back(api, now);
+                return;
+            }
             match self.scr {
                 Scr::Inbox => {
                     if let Some((i, focus)) = ui::inbox_hit(self.st.len, self.sel, x, y) {
@@ -296,9 +330,13 @@ mod device {
                             self.st.items[i].unread = false;
                             self.go(api, Scr::Message, now);
                         } else {
-                            self.sel = i;
                             motor.play(haptic::TICK);
-                            self.paint(api, now);
+                            if i.abs_diff(self.sel) == 1 {
+                                self.scroll(api, i, now);
+                            } else {
+                                self.sel = i;
+                                self.paint(api, now);
+                            }
                         }
                     }
                 }
@@ -419,6 +457,7 @@ mod device {
             quick: None,
             why: "",
             awake: false,
+            carry: None,
         };
         app.paint(api, api.now());
         loop {
@@ -457,8 +496,8 @@ mod device {
                 }
                 _ => {}
             }
-            let wait = app.wait(now, &motor);
-            let Some(ev) = api.event(wait) else { continue };
+            let wait = if app.carry.is_some() { 0 } else { app.wait(now, &motor) };
+            let Some(ev) = app.carry.take().or_else(|| api.event(wait)) else { continue };
             let now = api.now();
             match ev.kind {
                 MESSAGE => {
@@ -471,8 +510,7 @@ mod device {
                 CROWN if app.scr == Scr::Inbox && app.st.len > 0 => {
                     let n = (app.sel as i32 + ev.delta.signum() as i32).clamp(0, app.st.len as i32 - 1) as usize;
                     if n != app.sel {
-                        app.sel = n;
-                        app.paint(api, now);
+                        app.scroll(api, n, now);
                     }
                 }
                 BUTTON => {
