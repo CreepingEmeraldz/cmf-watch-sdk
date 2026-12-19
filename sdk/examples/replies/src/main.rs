@@ -1,6 +1,8 @@
 #![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
 
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod avatar;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod font;
 #[allow(dead_code)]
 mod font_data;
@@ -218,6 +220,11 @@ mod device {
                             }
                         }
                     }
+                    Host::PicBegin { who, side } => {
+                        crate::avatar::store().begin(who, side);
+                    }
+                    Host::PicData { who, off, data } => crate::avatar::store().data(who, off as usize, data),
+                    Host::PicEnd { who } => dirty |= crate::avatar::store().end(who),
                     _ => dirty |= self.st.apply(&h, now),
                 }
             }

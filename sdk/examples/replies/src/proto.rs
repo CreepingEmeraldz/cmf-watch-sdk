@@ -5,6 +5,8 @@
 //!   `T id text`                           more text for notification `id`
 //!   `D id`                                 gone on the phone
 //!   `Q id r1 1F r2 1F r3`                  up to three suggested replies for `id`; the watch shows them instead of the fixed chips
+//!   `W id who`                            notification `id` is from sender picture `who` (1..=250)
+//!   `V who side` / `P who off_hi off_lo px..` / `E who`   a sender picture: start, pixels, done (`avatar.rs`)
 //!   `S count`                              the phone has sent everything it holds
 //!   `A id status`                          reply result: 0 sent, 1 failed, 2 notification no longer there
 //! Watch to phone:
@@ -34,6 +36,10 @@ pub enum Host<'a> {
     More { id: u8, text: &'a [u8] },
     Del { id: u8 },
     Quick { id: u8, text: &'a [u8] },
+    Who { id: u8, who: u8 },
+    PicBegin { who: u8, side: u8 },
+    PicData { who: u8, off: u16, data: &'a [u8] },
+    PicEnd { who: u8 },
     Sync { count: u8 },
     Ack { id: u8, status: u8 },
 }
@@ -47,6 +53,10 @@ pub fn parse(m: &[u8]) -> Option<Host<'_>> {
         }
         (b'T', 3..) => Some(Host::More { id: m[1], text: &m[2..] }),
         (b'Q', 2..) => Some(Host::Quick { id: m[1], text: &m[2..] }),
+        (b'W', 3..) => Some(Host::Who { id: m[1], who: m[2] }),
+        (b'V', 3..) => Some(Host::PicBegin { who: m[1], side: m[2] }),
+        (b'P', 5..) => Some(Host::PicData { who: m[1], off: u16::from_be_bytes([m[2], m[3]]), data: &m[4..] }),
+        (b'E', 2..) => Some(Host::PicEnd { who: m[1] }),
         (b'D', 2..) => Some(Host::Del { id: m[1] }),
         (b'S', 2..) => Some(Host::Sync { count: m[1] }),
         (b'A', 3..) => Some(Host::Ack { id: m[1], status: m[2] }),
@@ -87,6 +97,8 @@ pub struct Item {
     pub id: u8,
     pub flags: u8,
     pub unread: bool,
+    /// Which sender picture goes with it (0: none, draw the letter).
+    pub who: u8,
     /// Watch clock when it arrived, and its age in minutes then.
     pub rx: u32,
     pub age0: u8,
@@ -105,6 +117,7 @@ impl Item {
         id: 0,
         flags: 0,
         unread: false,
+        who: 0,
         rx: 0,
         age0: 0,
         app_len: 0,
@@ -241,6 +254,14 @@ impl Store {
                 }
                 None => false,
             },
+            Host::Who { id, who } => match self.find(id) {
+                Some(i) => {
+                    self.items[i].who = who;
+                    true
+                }
+                None => false,
+            },
+            Host::PicBegin { .. } | Host::PicData { .. } | Host::PicEnd { .. } => false,
             Host::Del { id } => self.remove(id),
             Host::Sync { .. } | Host::Ack { .. } => false,
         }

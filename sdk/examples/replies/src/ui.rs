@@ -90,7 +90,47 @@ pub fn age_short(min: u32) -> Line {
     }
 }
 
-fn avatar(api: &Api, cx: i32, cy: i32, r: i32, title: &str, bg: Rgb) {
+/// Set while the inbox glides: pictures are skipped then (a draw per row is too slow for animation frames) and the
+/// letter circle is drawn; the picture appears when the glide ends.
+static mut GLIDING: bool = false;
+/// One row of a picture on its way to the panel; `Api::pixels` needs it in the app block, not on the stack.
+static mut ROW: [u16; 64] = [0; 64];
+
+fn isqrt(n: i32) -> i32 {
+    let (mut lo, mut hi) = (0, 64);
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if mid * mid <= n { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+/// Draws the sender picture `px` (SIDE x SIDE) as a disc of radius `r` (at most 32) centred on (`cx`, `cy`).
+fn photo(api: &Api, px: &[u16], cx: i32, cy: i32, r: i32) {
+    let side = crate::avatar::SIDE as i32;
+    let d = 2 * r;
+    let row = unsafe { &mut *(&raw mut ROW) };
+    for j in 0..d {
+        let t = 2 * j + 1 - d;
+        let w = isqrt(d * d - t * t).clamp(1, 64);
+        let x0 = cx - w / 2;
+        let sy = j * side / d;
+        for i in 0..w {
+            let sx = ((x0 + i - (cx - r)) * side / d).clamp(0, side - 1);
+            row[i as usize] = px[(sy * side + sx) as usize];
+        }
+        api.pixels(&row[..w as usize], x0 as i16, (cy - r + j) as i16, w as u16, 1);
+    }
+}
+
+fn avatar(api: &Api, cx: i32, cy: i32, r: i32, it: &Item, bg: Rgb) {
+    if it.who != 0 && !unsafe { GLIDING } && r <= 32 {
+        if let Some(px) = crate::avatar::store().get(it.who) {
+            photo(api, px, cx, cy, r);
+            return;
+        }
+    }
+    let title = it.title();
     let mut s = api;
     let hue = title.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) as usize % AVATARS.len();
     disc(&mut s, cx, cy, r, AVATARS[hue], bg);
@@ -156,7 +196,7 @@ fn card(api: &Api, it: &Item, (x, y, w, h): (i32, i32, i32, i32), focus: bool, n
     rrect(&mut s, x + b, y + b, w - 2 * b, h - 2 * b, 28 - b, face, edge);
     let r = if focus { 23 } else { 19 };
     let cy = y + h / 2;
-    avatar(api, x + 18 + r, cy, r, it.title(), face);
+    avatar(api, x + 18 + r, cy, r, it, face);
     let tx = x + 18 + 2 * r + 12;
     let right = x + w - 20;
     let time = age_short(it.age_min(now));
@@ -182,6 +222,7 @@ fn card(api: &Api, it: &Item, (x, y, w, h): (i32, i32, i32, i32), focus: bool, n
 
 /// `status` is why there is nothing yet. The count sits under the cards, clear of the clock.
 pub fn inbox(api: &Api, st: &Store, sel: usize, now: u32, status: &str, _hint: &str) {
+    unsafe { GLIDING = false };
     clear(api);
     if st.len == 0 {
         font::draw_centre(api, &F22, 233, 232, "No messages", TEXT, BG);
@@ -222,6 +263,7 @@ fn slot_rect(k: i32) -> (i32, i32, i32, i32) {
 /// One frame of the list scrolling from `from` to `to` (one step either way), `t` 0..=256 of the way (ease-out).
 /// Every card glides from its slot to the next and takes on the focused look on the way into the middle slot.
 pub fn inbox_frame(api: &Api, st: &Store, from: usize, to: usize, t: i32, now: u32) {
+    unsafe { GLIDING = true };
     let t = 256 - (256 - t) * (256 - t) / 256;
     let down = to > from;
     clear(api);
@@ -349,7 +391,7 @@ fn icon_x(api: &Api, cx: i32, cy: i32, r: i32, w: i32, c: Rgb, bg: Rgb) {
 pub fn message(api: &Api, it: &Item, now: u32) {
     clear(api);
     let mut s = api;
-    avatar(api, 233, 58, 26, it.title(), BG);
+    avatar(api, 233, 58, 26, it, BG);
     let tw = F22.width(it.title()).min(300);
     font::draw_fit(api, &F22, 233 - tw / 2, 112, it.title(), 300, TEXT, BG);
     let m = age_short(it.age_min(now));
