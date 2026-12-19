@@ -118,7 +118,7 @@ mod device {
                         None => ("them", ""),
                     };
                     let text = match self.quick {
-                        Some(q) => QUICK[q],
+                        Some(q) => self.quick_text(q),
                         None => self.d.text(),
                     };
                     ui::sent(api, to, app, text);
@@ -225,10 +225,18 @@ mod device {
             dirty && matches!(self.scr, Scr::Inbox | Scr::Message)
         }
 
+        /// The text of quick-reply chip `q` on the message being answered.
+        fn quick_text(&self, q: usize) -> &str {
+            match self.st.find(self.cur) {
+                Some(i) => self.st.items[i].quick(q),
+                None => QUICK[q.min(2)],
+            }
+        }
+
         /// Sends the reply text to the phone and waits for its answer.
         fn start_send(&mut self, api: &Api, now: u32) {
             let text: &[u8] = match self.quick {
-                Some(q) => QUICK[q].as_bytes(),
+                Some(q) => self.quick_text(q).as_bytes(),
                 None => self.d.bytes(),
             };
             let mut out = [0u8; 128];

@@ -4,6 +4,7 @@
 //!   `N id flags age app 1F title 1F text`  a notification (flags bit 0: can be replied to, bit 1: `T` follows)
 //!   `T id text`                           more text for notification `id`
 //!   `D id`                                 gone on the phone
+//!   `Q id r1 1F r2 1F r3`                  up to three suggested replies for `id`; the watch shows them instead of the fixed chips
 //!   `S count`                              the phone has sent everything it holds
 //!   `A id status`                          reply result: 0 sent, 1 failed, 2 notification no longer there
 //! Watch to phone:
@@ -22,12 +23,17 @@ pub const VERSION: u8 = 1;
 pub const R_CHUNK: usize = 125;
 
 pub const FLAG_REPLY: u8 = 1;
+/// Longest suggested reply kept, in bytes.
+pub const SUG_MAX: usize = 22;
+/// The chips shown when the phone has sent no suggestions.
+pub const QUICK: [&str; 3] = ["Yes", "On my way", "Can't now"];
 
 #[derive(Debug, PartialEq)]
 pub enum Host<'a> {
     New { id: u8, flags: u8, age: u8, app: &'a [u8], title: &'a [u8], text: &'a [u8] },
     More { id: u8, text: &'a [u8] },
     Del { id: u8 },
+    Quick { id: u8, text: &'a [u8] },
     Sync { count: u8 },
     Ack { id: u8, status: u8 },
 }
@@ -40,6 +46,7 @@ pub fn parse(m: &[u8]) -> Option<Host<'_>> {
             Some(Host::New { id: m[1], flags: m[2], age: m[3], app, title, text })
         }
         (b'T', 3..) => Some(Host::More { id: m[1], text: &m[2..] }),
+        (b'Q', 2..) => Some(Host::Quick { id: m[1], text: &m[2..] }),
         (b'D', 2..) => Some(Host::Del { id: m[1] }),
         (b'S', 2..) => Some(Host::Sync { count: m[1] }),
         (b'A', 3..) => Some(Host::Ack { id: m[1], status: m[2] }),
@@ -86,6 +93,8 @@ pub struct Item {
     app_len: u8,
     title_len: u8,
     text_len: u8,
+    sug_len: [u8; 3],
+    sug: [[u8; SUG_MAX]; 3],
     app: [u8; APP_MAX],
     title: [u8; TITLE_MAX],
     text: [u8; TEXT_MAX],
@@ -101,10 +110,50 @@ impl Item {
         app_len: 0,
         title_len: 0,
         text_len: 0,
+        sug_len: [0; 3],
+        sug: [[0; SUG_MAX]; 3],
         app: [0; APP_MAX],
         title: [0; TITLE_MAX],
         text: [0; TEXT_MAX],
     };
+
+    /// How many quick-reply chips this message has: the phone's suggestions, or the three fixed ones.
+    pub fn quick_n(&self) -> usize {
+        match self.sug_len.iter().filter(|&&l| l > 0).count() {
+            0 => 3,
+            n => n,
+        }
+    }
+    pub fn quick(&self, i: usize) -> &str {
+        if self.sug_len[0] == 0 {
+            return QUICK[i.min(2)];
+        }
+        let i = i.min(2);
+        core::str::from_utf8(&self.sug[i][..self.sug_len[i] as usize]).unwrap_or("")
+    }
+    fn set_suggestions(&mut self, t: &[u8]) {
+        self.sug_len = [0; 3];
+        let mut k = 0;
+        for part in t.split(|&b| b == SEP) {
+            if k == 3 {
+                break;
+            }
+            let mut tmp = [0u8; SUG_MAX];
+            let n = clean(&mut tmp, part) as usize;
+            let mut s = &tmp[..n];
+            while let [b' ', rest @ ..] = s {
+                s = rest;
+            }
+            while let [rest @ .., b' '] = s {
+                s = rest;
+            }
+            if !s.is_empty() {
+                self.sug[k][..s.len()].copy_from_slice(s);
+                self.sug_len[k] = s.len() as u8;
+                k += 1;
+            }
+        }
+    }
 
     pub fn repliable(&self) -> bool {
         self.flags & FLAG_REPLY != 0
@@ -185,6 +234,13 @@ impl Store {
                 }
                 None => false,
             },
+            Host::Quick { id, text } => match self.find(id) {
+                Some(i) => {
+                    self.items[i].set_suggestions(text);
+                    true
+                }
+                None => false,
+            },
             Host::Del { id } => self.remove(id),
             Host::Sync { .. } | Host::Ack { .. } => false,
         }
@@ -260,6 +316,27 @@ mod tests {
         s.apply(&Host::More { id: 1, text: &[b'z'; 400] }, 0);
         assert_eq!(s.items[0].text().len(), TEXT_MAX);
         assert!(!s.apply(&Host::More { id: 99, text: b"x" }, 0));
+    }
+
+    #[test]
+    fn suggestions_replace_the_fixed_chips() {
+        let mut s = Store::new();
+        let m = new_msg(1, "dinner?");
+        s.apply(&parse(&m).unwrap(), 0);
+        assert_eq!((s.items[0].quick_n(), s.items[0].quick(1)), (3, "On my way"));
+        let q = b"Q\x01 Sounds good \x1fWhat time?\x1f\x1fNo thanks";
+        assert!(s.apply(&parse(q).unwrap(), 0));
+        let it = &s.items[0];
+        assert_eq!((it.quick_n(), it.quick(0), it.quick(1), it.quick(2)), (3, "Sounds good", "What time?", "No thanks"));
+        assert!(s.apply(&parse(b"Q\x01Ok").unwrap(), 0));
+        assert_eq!((s.items[0].quick_n(), s.items[0].quick(0)), (1, "Ok"));
+        // empty list goes back to the fixed chips, unknown id is ignored
+        assert!(s.apply(&parse(b"Q\x01").unwrap(), 0));
+        assert_eq!(s.items[0].quick(0), "Yes");
+        assert!(!s.apply(&parse(b"Q\x63Ok").unwrap(), 0));
+        let long = b"Q\x01This suggestion is much too long to keep";
+        s.apply(&parse(long).unwrap(), 0);
+        assert_eq!(s.items[0].quick(0).len(), SUG_MAX);
     }
 
     #[test]

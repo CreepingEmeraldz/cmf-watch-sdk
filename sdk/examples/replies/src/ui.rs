@@ -4,6 +4,8 @@
 use crate::font::{self, F14, F18, F22, F26, Font};
 use crate::kbd::{Chip, Draft, KEY_H, Key, Kind, Layer, layer_label};
 use crate::proto::{Item, Store};
+#[allow(unused_imports)]
+pub use crate::proto::QUICK;
 use cmf_wp2_app::Api;
 use cmf_wp2_ui::color::Rgb;
 use cmf_wp2_ui::draw::{disc, line, rrect};
@@ -24,7 +26,6 @@ pub const FIELD: Rgb = Rgb(20, 20, 24);
 pub const AMBER: Rgb = Rgb(251, 191, 36);
 const AVATARS: [Rgb; 5] = [Rgb(249, 168, 212), Rgb(147, 197, 253), Rgb(252, 211, 77), Rgb(134, 239, 172), Rgb(196, 181, 253)];
 
-pub const QUICK: [&str; 3] = ["Yes", "On my way", "Can't now"];
 
 fn fill(api: &Api, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
     if w > 0 && h > 0 {
@@ -251,6 +252,7 @@ pub struct MsgLayout {
     pub lines: usize,
     pub chips_y: i32,
     pub chips: [(i32, i32); 3],
+    pub n_chips: usize,
     /// Reply pill, and the dismiss disc beside it as (x, y, d); both on the row at `y`.
     pub reply: (i32, i32, i32, i32),
     pub dismiss: (i32, i32, i32),
@@ -269,10 +271,19 @@ pub fn msg_layout(it: &Item) -> MsgLayout {
     let mut chips = [(0, 0); 3];
     let mut y = chips_y;
     if rep {
-        let w: [i32; 3] = [0, 1, 2].map(|i| F18.width(QUICK[i]) + 36);
-        let total = w[0] + w[1] + w[2] + 16;
+        // show as many chips as fit without cutting a word; a lone long one is cut
+        let mut n = it.quick_n();
+        let mut w = [0i32; 3];
+        for i in 0..n {
+            w[i] = F18.width(it.quick(i)) + 36;
+        }
+        while n > 1 && w[..n].iter().sum::<i32>() + 8 * (n as i32 - 1) > 330 {
+            n -= 1;
+        }
+        w[0] = w[0].min(330);
+        let total: i32 = w[..n].iter().sum::<i32>() + 8 * (n as i32 - 1);
         let mut x = 233 - total / 2;
-        for i in 0..3 {
+        for i in 0..n {
             chips[i] = (x, w[i]);
             x += w[i] + 8;
         }
@@ -285,7 +296,7 @@ pub fn msg_layout(it: &Item) -> MsgLayout {
     } else {
         ((83, y, 300, 56), (0, 0, 0))
     };
-    MsgLayout { bubble_h, lines, chips_y, chips, reply, dismiss, repliable: rep }
+    MsgLayout { bubble_h, lines, chips_y, chips, n_chips: if rep { chips.iter().filter(|c| c.1 > 0).count() } else { 0 }, reply, dismiss, repliable: rep }
 }
 
 fn inside(x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
@@ -300,7 +311,7 @@ pub enum MsgHit {
 
 pub fn msg_hit(l: &MsgLayout, x: i32, y: i32) -> Option<MsgHit> {
     if l.repliable {
-        for i in 0..3 {
+        for i in 0..l.n_chips {
             if inside(x, y, (l.chips[i].0, l.chips_y, l.chips[i].1, 42)) {
                 return Some(MsgHit::Quick(i));
             }
@@ -348,10 +359,12 @@ pub fn message(api: &Api, it: &Item, now: u32) {
     rrect(&mut s, 53, BUBBLE_Y, 360, l.bubble_h, 24, FOCUS, BG);
     font::draw_wrapped(api, &F18, 71, BUBBLE_Y + 14 + 18, 24, it.text(), 324, 3, false, TEXT, FOCUS);
     if l.repliable {
-        for i in 0..3 {
+        for i in 0..l.n_chips {
             let (x, w) = l.chips[i];
             pill(api, (x, l.chips_y, w, 42), BG, Some(ACC));
-            font::draw_centre(api, &F18, x + w / 2, l.chips_y + 21 + cap(&F18) / 2, QUICK[i], TEXT, BG);
+            let t = it.quick(i);
+            let tw = F18.width(t).min(w - 24);
+            font::draw_fit(api, &F18, x + w / 2 - tw / 2, l.chips_y + 21 + cap(&F18) / 2, t, w - 24, TEXT, BG);
         }
         let (x, y, w, h) = l.reply;
         pill(api, l.reply, ACC, None);
