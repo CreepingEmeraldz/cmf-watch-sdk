@@ -149,6 +149,7 @@ mod device {
             let m = kbd::suggestions(self.d, &mut sug);
             ui::field(api, self.d);
             ui::chips(api, &sug[..m]);
+            ui::back_btn(api); // the chip row's background fill reaches under the button
         }
 
         /// Glides the inbox one card up or down. Time-based: if the watch is slow the glide is just shorter, never
