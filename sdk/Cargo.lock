@@ -115,6 +115,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "maps"
+version = "0.1.0"
+dependencies = [
+ "cmf-wp2-app",
+ "cmf-wp2-ui",
+]
+
+[[package]]
 name = "mem-probe"
 version = "0.1.0"
 dependencies = [
@@ -140,6 +148,14 @@ name = "motor-hold"
 version = "0.1.0"
 dependencies = [
  "cmf-wp2-app",
+]
+
+[[package]]
+name = "replies"
+version = "0.1.0"
+dependencies = [
+ "cmf-wp2-app",
+ "cmf-wp2-ui",
 ]
 
 [[package]]

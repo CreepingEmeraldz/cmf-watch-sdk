@@ -1,0 +1,312 @@
+//! Draws the map into a strip of the screen at a time: anti-aliased roads and route, and your position. The
+//! framebuffer is 434 KB, far more than an app may hold, so the screen is built in bands and blitted one by one.
+//! Fixed point only (the watch has no FPU); world units are metres, screen units 1/16 px.
+
+use crate::proto::{self, Geo, WAY_MAJOR, WAY_MINOR, WAY_ROUTE};
+use cmf_wp2_ui::color::Rgb;
+use cmf_wp2_ui::motion::{Q14, cos, isqrt, sin};
+
+pub const W: i32 = 466;
+pub const BAND_H: i32 = 16;
+
+pub const GROUND: Rgb = Rgb(11, 13, 16);
+pub const MINOR: Rgb = Rgb(38, 43, 50);
+pub const MAJOR: Rgb = Rgb(57, 64, 74);
+pub const ROUTE: Rgb = Rgb(94, 234, 212);
+
+/// Degrees to sin and cos in Q14.
+pub fn sin_cos(deg: i32) -> (i32, i32) {
+    let a = (deg.rem_euclid(360) * 65536 / 360) as u16;
+    (sin(a), cos(a))
+}
+
+/// World to screen: the point (`ax`, `ay`) metres lands on pixel (`cx`, `cy`), the map turned so `deg` (a heading,
+/// clockwise from north) points up, `scale` in 1/256 px per metre.
+#[derive(Clone, Copy)]
+pub struct View {
+    pub cx: i32,
+    pub cy: i32,
+    pub ax: i32,
+    pub ay: i32,
+    pub s: i32,
+    pub c: i32,
+    pub scale: i32,
+}
+
+impl View {
+    pub fn new(cx: i32, cy: i32, ax: i32, ay: i32, deg: i32, scale: i32) -> View {
+        let (s, c) = sin_cos(deg);
+        View { cx, cy, ax, ay, s, c, scale }
+    }
+
+    /// Screen position in 1/16 px.
+    pub fn at(&self, x: i32, y: i32) -> (i32, i32) {
+        let (dx, dy) = (x - self.ax, y - self.ay);
+        let right = (dx * self.c - dy * self.s) >> 10; // metres * 16
+        let up = (dx * self.s + dy * self.c) >> 10;
+        (self.cx * 16 + (right * self.scale >> 8), self.cy * 16 - (up * self.scale >> 8))
+    }
+
+    /// Screen position in whole pixels.
+    #[allow(dead_code)]
+    pub fn px(&self, x: i32, y: i32) -> (i32, i32) {
+        let (a, b) = self.at(x, y);
+        ((a + 8) >> 4, (b + 8) >> 4)
+    }
+}
+
+/// `a` over `b`, 0..=16 of `a`.
+#[inline]
+fn mix(b: u16, a: u16, t: i32) -> u16 {
+    if t <= 0 {
+        return b;
+    }
+    if t >= 16 {
+        return a;
+    }
+    let (br, bg, bb) = ((b >> 11) as i32, ((b >> 5) & 63) as i32, (b & 31) as i32);
+    let (ar, ag, ab) = ((a >> 11) as i32, ((a >> 5) & 63) as i32, (a & 31) as i32);
+    let r = br + ((ar - br) * t >> 4);
+    let g = bg + ((ag - bg) * t >> 4);
+    let bl = bb + ((ab - bb) * t >> 4);
+    ((r << 11) | (g << 5) | bl) as u16
+}
+
+/// A band of the picture: `rows` rows from screen row `y0`.
+pub struct Band<'a> {
+    pub px: &'a mut [u16],
+    pub y0: i32,
+    pub rows: i32,
+}
+
+impl Band<'_> {
+    pub fn fill(&mut self, c: Rgb) {
+        self.px[..(W * self.rows) as usize].fill(c.rgb565());
+    }
+
+    /// Thick line with round ends, `hw` the half width in 1/16 px.
+    pub fn seg(&mut self, a: (i32, i32), b: (i32, i32), hw: i32, c: Rgb) {
+        let (lo_y, hi_y) = (a.1.min(b.1) - hw - 16, a.1.max(b.1) + hw + 16);
+        let (lo_x, hi_x) = (a.0.min(b.0) - hw - 16, a.0.max(b.0) + hw + 16);
+        if hi_y < self.y0 * 16 || lo_y >= (self.y0 + self.rows) * 16 || hi_x < 0 || lo_x >= W * 16 {
+            return;
+        }
+        let c = c.rgb565();
+        let (y_from, y_to) = ((lo_y >> 4).max(self.y0), (hi_y >> 4).min(self.y0 + self.rows - 1));
+        let (x_from, x_to) = ((lo_x >> 4).max(0), (hi_x >> 4).min(W - 1));
+        let (abx, aby) = (b.0 - a.0, b.1 - a.1);
+        let len2 = abx * abx + aby * aby;
+        let len = isqrt(len2);
+        let reach = hw + 8;
+        for y in y_from..=y_to {
+            let row = ((y - self.y0) * W) as usize;
+            for x in x_from..=x_to {
+                let (px, py) = (x * 16 + 8 - a.0, y * 16 + 8 - a.1);
+                let dot = px * abx + py * aby;
+                let d = if len2 == 0 || dot <= 0 {
+                    isqrt(px * px + py * py)
+                } else if dot >= len2 {
+                    let (qx, qy) = (px - abx, py - aby);
+                    isqrt(qx * qx + qy * qy)
+                } else {
+                    let cross = (px * aby - py * abx).abs();
+                    if cross >= reach * len {
+                        continue;
+                    }
+                    cross / len
+                };
+                let t = reach - d;
+                if t > 0 {
+                    let i = row + x as usize;
+                    self.px[i] = mix(self.px[i], c, t.min(16));
+                }
+            }
+        }
+    }
+
+    /// Soft disc, radius `r` in 1/16 px, `t` of 16 opaque.
+    pub fn disc(&mut self, at: (i32, i32), r: i32, c: Rgb, t: i32) {
+        let c = c.rgb565();
+        let (y_from, y_to) = (((at.1 - r - 16) >> 4).max(self.y0), ((at.1 + r + 16) >> 4).min(self.y0 + self.rows - 1));
+        let (x_from, x_to) = (((at.0 - r - 16) >> 4).max(0), ((at.0 + r + 16) >> 4).min(W - 1));
+        for y in y_from..=y_to {
+            let row = ((y - self.y0) * W) as usize;
+            for x in x_from..=x_to {
+                let (dx, dy) = (x * 16 + 8 - at.0, y * 16 + 8 - at.1);
+                let d = isqrt(dx * dx + dy * dy);
+                let cov = (r + 8 - d).clamp(0, 16);
+                if cov > 0 {
+                    let i = row + x as usize;
+                    self.px[i] = mix(self.px[i], c, cov * t >> 4);
+                }
+            }
+        }
+    }
+
+    /// Triangle with a flat tint (no edge smoothing), `t` of 16 opaque.
+    pub fn tri(&mut self, p: [(i32, i32); 3], c: Rgb, t: i32) {
+        let c = c.rgb565();
+        let lo = p.iter().map(|q| q.1).min().unwrap_or(0) >> 4;
+        let hi = p.iter().map(|q| q.1).max().unwrap_or(0) >> 4;
+        let (x_lo, x_hi) = (p.iter().map(|q| q.0).min().unwrap_or(0) >> 4, p.iter().map(|q| q.0).max().unwrap_or(0) >> 4);
+        let edge = |a: (i32, i32), b: (i32, i32), q: (i32, i32)| (b.0 - a.0) * (q.1 - a.1) - (b.1 - a.1) * (q.0 - a.0);
+        for y in lo.max(self.y0)..=hi.min(self.y0 + self.rows - 1) {
+            let row = ((y - self.y0) * W) as usize;
+            for x in x_lo.max(0)..=x_hi.min(W - 1) {
+                let q = (x * 16 + 8, y * 16 + 8);
+                let (e0, e1, e2) = (edge(p[0], p[1], q), edge(p[1], p[2], q), edge(p[2], p[0], q));
+                if (e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0) {
+                    let i = row + x as usize;
+                    self.px[i] = mix(self.px[i], c, t);
+                }
+            }
+        }
+    }
+}
+
+/// Half widths in 1/16 px at scale 1 px per metre; they grow a little when zoomed in and never vanish.
+fn widths(scale: i32) -> (i32, i32, i32, i32) {
+    let k = (scale * 3 / 8 + 192).clamp(128, 448); // 0.5 .. 1.75 of the base width, by scale
+    let w = |base: i32| (base * k / 256).max(10);
+    (w(24), w(52), w(86), w(60))
+}
+
+pub struct Scene<'a> {
+    pub view: View,
+    pub geo: &'a Geo,
+    /// The route as the detailed ways (following) or the whole overview line.
+    pub overview: bool,
+    pub route: bool,
+    /// You: where, and which way you face on the screen (degrees clockwise from up).
+    pub me: Option<((i32, i32), i32)>,
+}
+
+pub fn render(band: &mut Band, sc: &Scene) {
+    band.fill(GROUND);
+    let v = &sc.view;
+    let (minor, major, casing, route) = widths(v.scale);
+    let ways = sc.geo.ways();
+    for (want, hw, col) in [(WAY_MINOR, minor, MINOR), (WAY_MAJOR, major, MAJOR)] {
+        proto::for_each_segment(ways, |k, a, b| {
+            if k == want {
+                band.seg(v.at(a.0, a.1), v.at(b.0, b.1), hw, col);
+            }
+        });
+    }
+    if sc.route {
+        if sc.overview {
+            let pts = sc.geo.overview();
+            for pass in 0..2 {
+                for w in pts.windows(2) {
+                    let (a, b) = (v.at(w[0].0 as i32 * 8, w[0].1 as i32 * 8), v.at(w[1].0 as i32 * 8, w[1].1 as i32 * 8));
+                    if pass == 0 {
+                        band.seg(a, b, casing, GROUND);
+                    } else {
+                        band.seg(a, b, route, ROUTE);
+                    }
+                }
+            }
+        } else {
+            for pass in 0..2 {
+                proto::for_each_segment(ways, |k, a, b| {
+                    if k == WAY_ROUTE {
+                        let (a, b) = (v.at(a.0, a.1), v.at(b.0, b.1));
+                        if pass == 0 {
+                            band.seg(a, b, casing, GROUND);
+                        } else {
+                            band.seg(a, b, route, ROUTE);
+                        }
+                    }
+                });
+            }
+        }
+    }
+    if let Some((at, face)) = sc.me {
+        let (s, c) = sin_cos(face);
+        // a cone fanning out ahead of you
+        let pt = |len: i32, side: i32| (at.0 + (len * s + side * c) * 16 / Q14, at.1 - (len * c - side * s) * 16 / Q14);
+        band.tri([at, pt(74, -30), pt(74, 30)], ROUTE, 5);
+        band.disc(at, 15 * 16, Rgb(0, 0, 0), 8);
+        band.disc(at, 11 * 16, ROUTE, 16);
+        band.disc(at, 7 * 16, Rgb(255, 255, 255), 16);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_turns_the_map_so_it_points_up() {
+        // facing north: a point north of you is above, east is to the right
+        let v = View::new(233, 300, 0, 0, 0, 256);
+        assert_eq!(v.px(0, 100), (233, 200));
+        assert_eq!(v.px(100, 0), (333, 300));
+        // facing east: east is now up, north is to the left
+        let v = View::new(233, 300, 0, 0, 90, 256);
+        let (x, y) = v.px(100, 0);
+        assert!((x - 233).abs() <= 1 && (y - 200).abs() <= 1, "{x},{y}");
+        let (x, y) = v.px(0, 100);
+        assert!((x - 133).abs() <= 1 && (y - 300).abs() <= 1, "{x},{y}");
+        // facing south: upside down
+        let v = View::new(233, 300, 0, 0, 180, 256);
+        let (x, y) = v.px(0, 100);
+        assert!((x - 233).abs() <= 1 && (y - 400).abs() <= 1, "{x},{y}");
+    }
+
+    #[test]
+    fn scale_zooms_about_the_anchor() {
+        let v = View::new(233, 233, 50, 50, 0, 128);
+        assert_eq!(v.px(50, 50), (233, 233));
+        assert_eq!(v.px(250, 50), (333, 233));
+    }
+
+    #[test]
+    fn a_line_paints_its_pixels_and_only_those() {
+        let mut buf = vec![0u16; (W * BAND_H) as usize];
+        let mut b = Band { px: &mut buf, y0: 32, rows: BAND_H };
+        b.fill(GROUND);
+        // horizontal line through the middle of row 40, 6 px wide
+        b.seg((100 * 16, 40 * 16 + 8), (200 * 16, 40 * 16 + 8), 48, ROUTE);
+        let at = |x: i32, y: i32| buf[((y - 32) * W + x) as usize];
+        assert_eq!(at(150, 40), ROUTE.rgb565());
+        assert_eq!(at(150, 38), ROUTE.rgb565());
+        assert_eq!(at(150, 36), GROUND.rgb565());
+        assert_eq!(at(150, 44), GROUND.rgb565());
+        assert_eq!(at(50, 40), GROUND.rgb565());
+        // a rounded end reaches a little past the end point
+        assert_ne!(at(202, 40), GROUND.rgb565());
+        assert_eq!(at(210, 40), GROUND.rgb565());
+    }
+
+    #[test]
+    fn bands_join_up_seamlessly() {
+        let whole = |y0: i32, rows: i32| {
+            let mut buf = vec![0u16; (W * rows) as usize];
+            let mut b = Band { px: &mut buf, y0, rows };
+            b.fill(GROUND);
+            b.seg((20 * 16, 10 * 16), (300 * 16, 90 * 16), 60, MAJOR);
+            b.disc((200 * 16, 50 * 16), 150, ROUTE, 16);
+            buf
+        };
+        let full = whole(0, 96);
+        for y0 in (0..96).step_by(16) {
+            let part = whole(y0, 16);
+            assert_eq!(&full[(y0 * W) as usize..((y0 + 16) * W) as usize], &part[..], "band at {y0}");
+        }
+    }
+
+    #[test]
+    fn disc_and_tri_cover_their_centre() {
+        let mut buf = vec![0u16; (W * BAND_H) as usize];
+        let mut b = Band { px: &mut buf, y0: 0, rows: BAND_H };
+        b.fill(GROUND);
+        b.disc((100 * 16 + 8, 8 * 16 + 8), 5 * 16, ROUTE, 16);
+        assert_eq!(buf[(8 * W + 100) as usize], ROUTE.rgb565());
+        assert_eq!(buf[(8 * W + 108) as usize], GROUND.rgb565());
+        let mut b = Band { px: &mut buf, y0: 0, rows: BAND_H };
+        b.tri([(300 * 16, 0), (320 * 16, 15 * 16), (280 * 16, 15 * 16)], ROUTE, 16);
+        assert_eq!(buf[(10 * W + 300) as usize], ROUTE.rgb565());
+        assert_eq!(buf[(2 * W + 250) as usize], GROUND.rgb565());
+    }
+}

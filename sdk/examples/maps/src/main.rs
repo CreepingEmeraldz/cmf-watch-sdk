@@ -1,0 +1,575 @@
+#![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
+
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod font;
+#[allow(dead_code)]
+mod font_data;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod geo;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod kbd;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod proto;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod ui;
+
+#[cfg(not(any(target_os = "none", wp2_sim)))]
+fn main() {}
+
+#[cfg(any(target_os = "none", wp2_sim))]
+mod device {
+    use crate::geo::{Scene, View};
+    use crate::kbd::{self, Draft, Key, Kind, Layer, MAX_KEYS};
+    use crate::proto::{self, Store};
+    use crate::ui;
+    #[allow(unused_imports)]
+    use crate::geo as _g;
+    use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+    use cmf_wp2_ui::haptic::{self, Motor};
+
+    cmf_wp2_app::entry!(main);
+    cmf_wp2_app::app_icon!();
+    cmf_wp2_app::app_features!(cmf_wp2_app::PAGE);
+
+    static mut STORE: Store = Store::new();
+    static mut DRAFT: Draft = Draft::new();
+
+    const HELLO_MS: u32 = 4000;
+    /// Following: px per metre in 1/256, crown steps through these.
+    const FOLLOW_SCALE: [i32; 3] = [154, 256, 410];
+    /// Overview zoom steps on top of the fit-everything scale.
+    const OVER_ZOOM: [i32; 6] = [256, 320, 400, 500, 625, 780];
+    const PUCK: (i32, i32) = (233, 300);
+    const PRESS_MS: u32 = 90;
+    const BACK_FIRST_MS: u32 = 450;
+    const BACK_REPEAT_MS: u32 = 90;
+
+    fn after(now: u32, t: u32) -> bool {
+        (now.wrapping_sub(t) as i32) >= 0
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scr {
+        Places,
+        Keys,
+        Searching,
+        Routing,
+        Follow,
+        Turn,
+        Over,
+        Arrived,
+        Failed,
+    }
+
+    struct Drag {
+        x: i32,
+        y: i32,
+        step_y: i32,
+        moved: bool,
+    }
+
+    struct App {
+        st: &'static mut Store,
+        d: &'static mut Draft,
+        layer: Layer,
+        pressed: Option<usize>,
+        press_end: u32,
+        bk_next: Option<u32>,
+        /// The list on the watch is search results, not saved places.
+        results: bool,
+        scr: Scr,
+        sel: usize,
+        /// Where we are going, for the screens that say so.
+        to: [u8; proto::PLACE_MAX],
+        to_len: usize,
+        zoom: usize,
+        over_zoom: usize,
+        hello_at: Option<u32>,
+        tries: u8,
+        awake: bool,
+        drag: Option<Drag>,
+    }
+
+    impl App {
+        fn status(&self) -> &'static str {
+            if self.st.synced {
+                "Add places in the Watch Replies app on your phone."
+            } else if self.tries >= 3 {
+                "Can't find the Watch Replies app on your phone. Open it and check Bluetooth and Maps."
+            } else {
+                "Waiting for your phone..."
+            }
+        }
+
+        fn driving(&self) -> bool {
+            matches!(self.scr, Scr::Follow | Scr::Turn | Scr::Over)
+        }
+
+        fn view_follow(&self) -> View {
+            View::new(PUCK.0, PUCK.1, self.st.x, self.st.y, self.st.hdg as i32, FOLLOW_SCALE[self.zoom])
+        }
+
+        /// The whole route (and you) in view, north up; zoomed in from there about your position.
+        fn view_over(&self) -> View {
+            let (mut lx, mut hx, mut ly, mut hy) = (self.st.x, self.st.x, self.st.y, self.st.y);
+            for p in self.st.live.overview() {
+                let (x, y) = (p.0 as i32 * 8, p.1 as i32 * 8);
+                (lx, hx, ly, hy) = (lx.min(x), hx.max(x), ly.min(y), hy.max(y));
+            }
+            let span = (hx - lx).max(hy - ly).max(60);
+            let fit = (300 * 256 / span).clamp(6, 1024);
+            let k = self.over_zoom;
+            let scale = fit * OVER_ZOOM[k] / 256;
+            let (ax, ay) = if k == 0 { ((lx + hx) / 2, (ly + hy) / 2) } else { (self.st.x, self.st.y) };
+            View::new(233, 233, ax, ay, 0, scale)
+        }
+
+        fn paint(&mut self, api: &Api) {
+            let st = &*self.st;
+            match self.scr {
+                Scr::Places => ui::places(api, st, self.sel, self.status(), self.results),
+                Scr::Keys => {
+                    let mut k = [Key { x: 0, y: 0, w: 0, h: 0, kind: Kind::Space }; MAX_KEYS];
+                    let n = kbd::layout(self.layer, &mut k);
+                    ui::keyboard(api, &k[..n], self.layer, self.d);
+                    ui::round_back(api);
+                }
+                Scr::Searching => ui::searching(api, self.d.text()),
+                Scr::Routing => ui::routing(api, core::str::from_utf8(&self.to[..self.to_len]).unwrap_or("")),
+                Scr::Arrived => ui::arrived(api, core::str::from_utf8(&self.to[..self.to_len]).unwrap_or("")),
+                Scr::Failed => ui::failed(api, st.arg),
+                Scr::Turn => ui::turn_view(api, st),
+                Scr::Follow => {
+                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, me: st.have_pos.then_some(((PUCK.0 * 16, PUCK.1 * 16), 0)) };
+                    ui::map(api, &sc);
+                    ui::follow_overlay(api, st);
+                }
+                Scr::Over => {
+                    let v = self.view_over();
+                    let at = v.at(st.x, st.y);
+                    let sc = Scene { view: v, geo: &st.live, overview: true, route: true, me: st.have_pos.then_some((at, st.hdg as i32)) };
+                    ui::map(api, &sc);
+                    ui::overview_overlay(api, st);
+                }
+            }
+            if self.scr == Scr::Turn {
+                // back button is part of the turn view
+            }
+            api.show();
+        }
+
+        fn go(&mut self, api: &Api, scr: Scr) {
+            self.scr = scr;
+            self.drag = None;
+            self.pressed = None;
+            self.bk_next = None;
+            let want = self.driving() || matches!(scr, Scr::Keys | Scr::Searching);
+            if want != self.awake {
+                api.keep_screen_on(want);
+                self.awake = want;
+            }
+            self.paint(api);
+        }
+
+        fn hello(&mut self, api: &Api, now: u32) {
+            if self.st.synced {
+                self.hello_at = None;
+                return;
+            }
+            let mut b = [0u8; 2];
+            let ok = api.send(proto::hello(&mut b)) == 0;
+            self.tries = self.tries.saturating_add(1);
+            let gap = if self.tries >= 8 { 15000 } else if ok { HELLO_MS } else { 3000 };
+            self.hello_at = Some(now.wrapping_add(gap));
+        }
+
+        /// Takes in everything the phone has sent. True when the screen needs a repaint.
+        fn drain(&mut self, api: &Api, motor: &mut Motor) -> bool {
+            let mut buf = [0u8; 128];
+            let mut dirty = false;
+            let was = self.st.state;
+            let mut forced = false;
+            let (kind, angle, name_differs) = (self.st.turn.kind, self.st.turn.angle, self.st.turn.name().len());
+            while let Some(m) = api.recv(&mut buf) {
+                let Some(h) = proto::parse(m) else { continue };
+                // a search can start and finish between two looks at the state: its end still counts as a change
+                forced |= matches!(h, proto::Host::State { state: proto::ST_SEARCHING | proto::ST_RESULTS, .. });
+                dirty |= self.st.apply(&h);
+            }
+            if self.st.state != was || forced {
+                match self.st.state {
+                    proto::ST_IDLE => {
+                        self.results = false;
+                        if self.scr != Scr::Places && self.scr != Scr::Keys {
+                            self.scr = Scr::Places;
+                        }
+                    }
+                    proto::ST_SEARCHING => {
+                        if self.scr == Scr::Keys || self.scr == Scr::Places {
+                            self.scr = Scr::Searching;
+                        }
+                    }
+                    proto::ST_RESULTS => match self.st.arg {
+                        2 => {
+                            self.st.arg = 2;
+                            motor.play(haptic::ALERT);
+                            self.scr = Scr::Failed;
+                        }
+                        _ => {
+                            self.results = true;
+                            self.sel = 0;
+                            if self.scr == Scr::Searching {
+                                self.scr = Scr::Places;
+                            }
+                        }
+                    },
+                    proto::ST_ROUTING => self.scr = Scr::Routing,
+                    proto::ST_DRIVING | proto::ST_REROUTING => {
+                        if !self.driving() {
+                            self.scr = Scr::Follow;
+                        }
+                    }
+                    proto::ST_ARRIVED => {
+                        motor.play(haptic::DONE);
+                        self.scr = Scr::Arrived;
+                    }
+                    proto::ST_FAILED => {
+                        motor.play(haptic::ALERT);
+                        self.scr = Scr::Failed;
+                    }
+                    _ => {}
+                }
+                let want = self.driving() || matches!(self.scr, Scr::Keys | Scr::Searching);
+                if want != self.awake {
+                    api.keep_screen_on(want);
+                    self.awake = want;
+                }
+                dirty = true;
+            }
+            // a new instruction buzzes once
+            let t = &self.st.turn;
+            if self.driving() && t.valid && (t.kind != kind || t.angle != angle || t.name().len() != name_differs) {
+                motor.play(haptic::ALERT);
+            }
+            self.sel = self.sel.min(self.st.n_places.saturating_sub(1));
+            dirty
+        }
+
+        fn go_to(&mut self, api: &Api, i: usize) {
+            let name = self.st.places[i].name().as_bytes();
+            let n = name.len().min(self.to.len());
+            self.to[..n].copy_from_slice(&name[..n]);
+            self.to_len = n;
+            let mut b = [0u8; 2];
+            api.send(proto::go(&mut b, i as u8));
+            self.scr = Scr::Routing;
+            self.paint(api);
+        }
+
+        fn stop_trip(&mut self, api: &Api) {
+            let mut b = [0u8; 2];
+            api.send(proto::stop(&mut b));
+            self.st.state = proto::ST_IDLE;
+            self.st.have_pos = false;
+            self.st.have_stats = false;
+            self.st.turn.valid = false;
+            self.st.then.valid = false;
+            self.go(api, Scr::Places);
+        }
+
+        fn touch(&mut self, api: &Api, x: i32, y: i32, motor: &mut Motor) {
+            match self.scr {
+                Scr::Places => {
+                    if ui::in_rect(x, y, ui::search_rect(self.st.n_places)) {
+                        motor.play(haptic::TICK);
+                        self.d.clear();
+                        self.layer = Layer::Lower;
+                        self.go(api, Scr::Keys);
+                    } else if let Some((i, focus)) = ui::places_hit(self.st.n_places, self.sel, x, y) {
+                        motor.play(haptic::TICK);
+                        if focus {
+                            self.go_to(api, i);
+                        } else {
+                            self.sel = i;
+                            self.paint(api);
+                        }
+                    }
+                }
+                Scr::Follow => {
+                    if self.st.turn.valid && ui::in_rect(x, y, ui::CHIP) {
+                        motor.play(haptic::TICK);
+                        self.go(api, Scr::Turn);
+                    } else if ui::in_rect(x, y, ui::NAV_BTN) {
+                        motor.play(haptic::TICK);
+                        self.over_zoom = 0;
+                        self.go(api, Scr::Over);
+                    }
+                }
+                Scr::Over => {
+                    if ui::in_rect(x, y, ui::NAV_BTN) {
+                        motor.play(haptic::TICK);
+                        self.go(api, Scr::Follow);
+                    }
+                }
+                Scr::Turn => {
+                    if ui::in_rect(x, y, ui::BACK) {
+                        motor.play(haptic::TICK);
+                        self.go(api, Scr::Follow);
+                    }
+                }
+                Scr::Arrived | Scr::Failed => {
+                    if ui::in_rect(x, y, ui::DONE_BTN) {
+                        motor.play(haptic::TICK);
+                        self.stop_trip(api);
+                    }
+                }
+                Scr::Keys => {
+                    if ui::in_rect(x, y, ui::BACK) {
+                        motor.play(haptic::TICK);
+                        self.go(api, Scr::Places);
+                        return;
+                    }
+                    let mut k = [Key { x: 0, y: 0, w: 0, h: 0, kind: Kind::Space }; MAX_KEYS];
+                    let n = kbd::layout(self.layer, &mut k);
+                    if let Some(i) = kbd::hit(&k[..n], x, y) {
+                        self.tap_key(api, &k, i, motor);
+                    }
+                }
+                Scr::Routing | Scr::Searching => {}
+            }
+        }
+
+        fn tap_key(&mut self, api: &Api, k: &[Key; MAX_KEYS], idx: usize, motor: &mut Motor) {
+            let before = self.layer;
+            motor.play(haptic::TICK);
+            match k[idx].kind {
+                Kind::Char(c) => {
+                    self.d.push(c);
+                }
+                Kind::Space => {
+                    // no leading or doubled spaces in a search
+                    if !self.d.is_empty() && !self.d.text().ends_with(' ') {
+                        self.d.push(b' ');
+                    }
+                }
+                Kind::Back => {
+                    self.d.pop();
+                    self.bk_next = Some(api.now().wrapping_add(BACK_FIRST_MS));
+                }
+                Kind::Shift => {
+                    self.layer = if self.layer == Layer::Upper { Layer::Lower } else { Layer::Upper };
+                }
+                Kind::Layer(to) => self.layer = to,
+                Kind::Send => {
+                    if !self.d.is_empty() {
+                        return self.search(api);
+                    }
+                    return;
+                }
+            }
+            // a capital is for one letter
+            if matches!(k[idx].kind, Kind::Char(_)) && self.layer == Layer::Upper {
+                self.layer = Layer::Lower;
+            }
+            if self.layer != before || matches!(k[idx].kind, Kind::Layer(_)) {
+                self.paint(api);
+                return;
+            }
+            self.pressed = Some(idx);
+            self.press_end = api.now().wrapping_add(PRESS_MS);
+            ui::key(api, &k[idx], self.layer, true);
+            ui::field(api, self.d);
+            ui::round_back(api);
+            api.show();
+        }
+
+        fn release(&mut self, api: &Api) {
+            self.bk_next = None;
+            if let Some(i) = self.pressed.take() {
+                let mut k = [Key { x: 0, y: 0, w: 0, h: 0, kind: Kind::Space }; MAX_KEYS];
+                let n = kbd::layout(self.layer, &mut k);
+                if i < n {
+                    ui::key(api, &k[i], self.layer, false);
+                    api.show();
+                }
+            }
+        }
+
+        fn search(&mut self, api: &Api) {
+            // trailing space is noise
+            while self.d.text().ends_with(' ') {
+                self.d.pop();
+            }
+            let mut b = [0u8; 1 + proto::QUERY_MAX];
+            let n = proto::query(&mut b, self.d.bytes());
+            api.send(&b[..n]);
+            self.go(api, Scr::Searching);
+        }
+
+        /// The back swipe or button. True leaves the app.
+        fn back(&mut self, api: &Api) -> bool {
+            match self.scr {
+                Scr::Places if self.results => {
+                    // back to the saved places: the phone sends them again
+                    self.results = false;
+                    self.st.n_places = 0;
+                    let mut b = [0u8; 1 + proto::QUERY_MAX];
+                    let n = proto::query(&mut b, b"");
+                    api.send(&b[..n]);
+                    self.paint(api);
+                }
+                Scr::Places => return true,
+                Scr::Keys | Scr::Searching => self.go(api, Scr::Places),
+                Scr::Turn | Scr::Over => self.go(api, Scr::Follow),
+                Scr::Follow | Scr::Routing | Scr::Arrived | Scr::Failed => self.stop_trip(api),
+            }
+            false
+        }
+
+        fn crown(&mut self, api: &Api, delta: i32) {
+            let up = delta > 0;
+            match self.scr {
+                Scr::Places if self.st.n_places > 0 => {
+                    let n = (self.sel as i32 + delta.signum()).clamp(0, self.st.n_places as i32 - 1) as usize;
+                    if n != self.sel {
+                        self.sel = n;
+                        self.paint(api);
+                    }
+                }
+                Scr::Follow => {
+                    let z = (self.zoom as i32 + if up { 1 } else { -1 }).clamp(0, FOLLOW_SCALE.len() as i32 - 1) as usize;
+                    if z != self.zoom {
+                        self.zoom = z;
+                        self.paint(api);
+                    }
+                }
+                Scr::Over => {
+                    let z = (self.over_zoom as i32 + if up { 1 } else { -1 }).clamp(0, OVER_ZOOM.len() as i32 - 1) as usize;
+                    if z != self.over_zoom {
+                        self.over_zoom = z;
+                        self.paint(api);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn main(api: &'static Api) -> i32 {
+        api.own_back(true);
+        api.touch_moves(true);
+        let mut motor = Motor::new(api);
+        let mut app = App {
+            st: unsafe { &mut *&raw mut STORE },
+            d: unsafe { &mut *&raw mut DRAFT },
+            layer: Layer::Lower,
+            pressed: None,
+            press_end: 0,
+            bk_next: None,
+            results: false,
+            scr: Scr::Places,
+            sel: 0,
+            to: [0; proto::PLACE_MAX],
+            to_len: 0,
+            zoom: 1,
+            over_zoom: 0,
+            hello_at: Some(api.now()),
+            tries: 0,
+            awake: false,
+            drag: None,
+        };
+        app.paint(api);
+        loop {
+            let now = api.now();
+            motor.update();
+            if app.hello_at.is_some_and(|t| after(now, t)) {
+                app.hello(api, now);
+                if !app.st.synced && app.scr == Scr::Places {
+                    app.paint(api);
+                }
+            }
+            if app.bk_next.is_some_and(|t| after(now, t)) {
+                if app.d.pop() {
+                    app.bk_next = Some(now.wrapping_add(BACK_REPEAT_MS));
+                    ui::field(api, app.d);
+                    ui::round_back(api);
+                    api.show();
+                } else {
+                    app.bk_next = None;
+                }
+            }
+            if app.pressed.is_some() && after(now, app.press_end) {
+                app.release(api);
+            }
+            let mut wait = motor.wait().unwrap_or(u32::MAX);
+            for due in [app.hello_at, app.bk_next, app.pressed.map(|_| app.press_end)].into_iter().flatten() {
+                wait = wait.min((due.wrapping_sub(now) as i32).max(1) as u32);
+            }
+            let Some(ev) = api.event(wait) else { continue };
+            match ev.kind {
+                MESSAGE => {
+                    if app.drain(api, &mut motor) {
+                        app.paint(api);
+                    }
+                }
+                TOUCH_DOWN if app.scr == Scr::Places && app.st.n_places > 0 => {
+                    app.drag = Some(Drag { x: ev.x as i32, y: ev.y as i32, step_y: ev.y as i32, moved: false });
+                }
+                TOUCH_DOWN => app.touch(api, ev.x as i32, ev.y as i32, &mut motor),
+                TOUCH_MOVE if app.scr == Scr::Places => {
+                    if let Some(mut d) = app.drag.take() {
+                        let y = ev.y as i32;
+                        if (y - d.y).abs() > 12 {
+                            d.moved = true;
+                        }
+                        // one place per 46 px of drag
+                        while d.moved && d.step_y - y >= 46 && app.sel + 1 < app.st.n_places {
+                            d.step_y -= 46;
+                            app.sel += 1;
+                            app.paint(api);
+                        }
+                        while d.moved && y - d.step_y >= 46 && app.sel > 0 {
+                            d.step_y += 46;
+                            app.sel -= 1;
+                            app.paint(api);
+                        }
+                        if d.moved {
+                            d.step_y = d.step_y.clamp(y - 46, y + 46);
+                        }
+                        app.drag = Some(d);
+                    }
+                }
+                TOUCH_UP => {
+                    app.release(api);
+                    if let Some(d) = app.drag.take() {
+                        if !d.moved {
+                            app.touch(api, d.x, d.y, &mut motor);
+                        }
+                    }
+                }
+                CROWN => app.crown(api, ev.delta as i32),
+                BUTTON => {
+                    if app.back(api) {
+                        return 0;
+                    }
+                }
+                PAUSE => {
+                    motor.off();
+                    loop {
+                        match api.event(u32::MAX).map(|e| e.kind) {
+                            Some(RESUME) => break,
+                            Some(BUTTON) => return 0,
+                            _ => {}
+                        }
+                    }
+                    app.st.synced = false;
+                    app.tries = 0;
+                    app.hello_at = Some(api.now());
+                    app.drain(api, &mut motor);
+                    app.paint(api);
+                }
+                _ => {}
+            }
+        }
+    }
+}
