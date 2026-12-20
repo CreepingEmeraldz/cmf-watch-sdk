@@ -14,6 +14,8 @@ pub const MINOR: Rgb = Rgb(38, 43, 50);
 pub const MAJOR: Rgb = Rgb(57, 64, 74);
 pub const ROUTE: Rgb = Rgb(94, 234, 212);
 /// The part of the route you have already driven.
+/// The place you are going to.
+pub const DEST: Rgb = Rgb(255, 99, 92);
 pub const PASSED: Rgb = Rgb(44, 98, 94);
 
 /// Degrees to sin and cos in Q14.
@@ -53,6 +55,15 @@ impl View {
     pub fn smooth(cx: i32, cy: i32, x16: i32, y16: i32, deg16: i32, scale: i32) -> View {
         let (s, c) = sin_cos16(deg16);
         View { cx, cy, ax: x16 >> 4, ay: y16 >> 4, fx: x16 & 15, fy: y16 & 15, s, c, scale }
+    }
+
+    /// The point of the world (whole metres) under screen pixel (`sx`, `sy`).
+    pub fn world(&self, sx: i32, sy: i32) -> (i32, i32) {
+        let right = ((sx - self.cx) as i64 * 256) / self.scale as i64; // metres
+        let up = ((self.cy - sy) as i64 * 256) / self.scale as i64;
+        let dx = (right * self.c as i64 + up * self.s as i64) >> 14;
+        let dy = (up * self.c as i64 - right * self.s as i64) >> 14;
+        (self.ax + ((self.fx as i64 + dx * 16) >> 4) as i32, self.ay + ((self.fy as i64 + dy * 16) >> 4) as i32)
     }
 
     /// Screen position in 1/16 px of a point given in 1/16 m.
@@ -205,6 +216,8 @@ pub struct Scene<'a> {
     pub lite: bool,
     /// How many segments of the route lie behind you (they are drawn dim).
     pub passed: usize,
+    /// The end of the route, metres.
+    pub dest: Option<(i32, i32)>,
     /// You: where, and which way you face on the screen (degrees clockwise from up).
     pub me: Option<((i32, i32), i32)>,
 }
@@ -253,6 +266,12 @@ pub fn render(band: &mut Band, sc: &Scene) {
                 });
             }
         }
+    }
+    if let Some((x, y)) = sc.dest {
+        let at = v.at(x, y);
+        band.disc(at, 17 * 16, Rgb(0, 0, 0), 8);
+        band.disc(at, 14 * 16, DEST, 16);
+        band.disc(at, 5 * 16, Rgb(255, 255, 255), 16);
     }
     if let Some((at, face)) = sc.me {
         let (s, c) = sin_cos(face);
@@ -305,6 +324,16 @@ pub fn overview_passed(pts: &[(i16, i16)], x: i32, y: i32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn world_undoes_at() {
+        for deg in [0, 37, 90, 200] {
+            let v = View::new(233, 300, 120, -40, deg, 256);
+            let (sx, sy) = v.px(150, 10);
+            let (x, y) = v.world(sx, sy);
+            assert!((x - 150).abs() <= 1 && (y - 10).abs() <= 1, "{deg}: {x},{y}");
+        }
+    }
 
     #[test]
     fn heading_turns_the_map_so_it_points_up() {

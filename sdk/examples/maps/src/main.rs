@@ -110,6 +110,11 @@ mod device {
         turn_seen: u8,
         /// When the screen was last touched.
         last_touch: u32,
+        /// A touch began at the very edge: a back swipe may follow.
+        edge_at: u32,
+        /// Where the phone was last asked for roads (metres), and the map set that was current then.
+        req: (i32, i32),
+        req_map: u8,
     }
 
     #[derive(Clone, Copy)]
@@ -171,9 +176,39 @@ mod device {
             self.anim_due = if moving && self.pan_drag.is_none() { Some(api.now().wrapping_add(FRAME_GAP_MS)) } else { None };
         }
 
+        /// The middle of what is on the screen, metres. None when the whole route is in view (nothing to ask for).
+        fn view_centre(&self) -> Option<(i32, i32)> {
+            let here = (self.glide.x >> 8, self.glide.y >> 8);
+            match self.scr {
+                Scr::Follow if self.pan == (0, 0) => Some(here),
+                Scr::Follow => Some(self.view_follow().world(233, 233)),
+                Scr::Over if self.over_zoom > 0 => Some(self.view_over().world(233, 233)),
+                _ => None,
+            }
+        }
+
+        /// Asks the phone for roads around where the map is being looked at, once that is somewhere new.
+        fn sync_view(&mut self, api: &Api) {
+            let Some(c) = self.view_centre() else { return };
+            let (dx, dy) = ((c.0 - self.req.0) as i64, (c.1 - self.req.1) as i64);
+            if (dx * dx + dy * dy).isqrt() < 150 {
+                return;
+            }
+            let mut b = [0u8; 5];
+            if api.send(proto::view(&mut b, c.0, c.1)) == 0 {
+                self.req = c;
+            }
+        }
+
         /// The phone has sent something while a map is showing.
         fn map_msg(&mut self, api: &Api) {
             self.glide.fix(self.st, api.now());
+            if self.st.map_seq != self.req_map {
+                // a new map set is centred on you: roads for where you are looking come again if it is elsewhere
+                self.req_map = self.st.map_seq;
+                self.req = (self.glide.x >> 8, self.glide.y >> 8);
+                self.sync_view(api);
+            }
             if self.anim_due.is_none() {
                 self.anim_due = Some(api.now());
             }
@@ -209,14 +244,14 @@ mod device {
                 Scr::Failed => ui::failed(api, st.arg),
                 Scr::Turn => ui::turn_view(api, st),
                 Scr::Follow => {
-                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, lite: self.lite, passed: geo::route_passed(st.live.ways(), self.glide.x >> 8, self.glide.y >> 8), me: st.have_pos.then_some((((PUCK.0 + self.pan.0) * 16, (PUCK.1 + self.pan.1) * 16), 0)) };
+                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, lite: self.lite, passed: geo::route_passed(st.live.ways(), self.glide.x >> 8, self.glide.y >> 8), dest: st.live.overview().last().map(|p| (p.0 as i32 * 8, p.1 as i32 * 8)), me: st.have_pos.then_some((((PUCK.0 + self.pan.0) * 16, (PUCK.1 + self.pan.1) * 16), 0)) };
                     ui::map(api, &sc);
                     ui::follow_overlay(api, st, self.pan != (0, 0));
                 }
                 Scr::Over => {
                     let v = self.view_over();
                     let at = v.at16(self.glide.x >> 4, self.glide.y >> 4);
-                    let sc = Scene { view: v, geo: &st.live, overview: true, route: true, lite: self.lite, passed: geo::overview_passed(st.live.overview(), self.glide.x >> 8, self.glide.y >> 8), me: st.have_pos.then_some((at, (self.glide.h + 8) >> 4)) };
+                    let sc = Scene { view: v, geo: &st.live, overview: true, route: true, lite: self.lite, passed: geo::overview_passed(st.live.overview(), self.glide.x >> 8, self.glide.y >> 8), dest: st.live.overview().last().map(|p| (p.0 as i32 * 8, p.1 as i32 * 8)), me: st.have_pos.then_some((at, (self.glide.h + 8) >> 4)) };
                     ui::map(api, &sc);
                     ui::overview_overlay(api, st);
                 }
@@ -377,6 +412,7 @@ mod device {
                             // pushed away from you: the button brings you back
                             self.pan = (0, 0);
                             self.paint(api);
+                            self.sync_view(api);
                         } else {
                             self.over_zoom = 0;
                             self.go(api, Scr::Over);
@@ -528,6 +564,7 @@ mod device {
                     if z != self.over_zoom {
                         self.over_zoom = z;
                         self.paint(api);
+                        self.sync_view(api);
                     }
                 }
                 _ => {}
@@ -565,6 +602,9 @@ mod device {
             turn_dist: 0,
             turn_seen: 0,
             last_touch: 0,
+            edge_at: 0,
+            req: (0, 0),
+            req_map: 0,
         };
         app.paint(api);
         loop {
@@ -619,6 +659,9 @@ mod device {
                     app.drag = Some(Drag { x: ev.x as i32, y: ev.y as i32, step_y: ev.y as i32, moved: false });
                 }
                 TOUCH_DOWN if matches!(app.scr, Scr::Follow | Scr::Over) => {
+                    if ev.x < 44 {
+                        app.edge_at = api.now();
+                    }
                     app.pan_drag = Some(PanDrag { x: ev.x as i32, y: ev.y as i32, moved: false, painted: api.now() });
                 }
                 TOUCH_DOWN => app.touch(api, ev.x as i32, ev.y as i32, &mut motor),
@@ -670,6 +713,7 @@ mod device {
                     let d = app.pan_drag.take().unwrap_or(PanDrag { x: 0, y: 0, moved: false, painted: 0 });
                     if d.moved {
                         app.paint(api);
+                        app.sync_view(api);
                     } else {
                         app.touch(api, d.x, d.y, &mut motor);
                     }
@@ -684,6 +728,13 @@ mod device {
                 }
                 CROWN => app.crown(api, ev.delta as i32),
                 BUTTON => {
+                    // a swipe in from the edge is the back gesture: on the map it is more likely a slip than a wish to stop
+                    let now = api.now();
+                    if matches!(app.scr, Scr::Follow | Scr::Over)
+                        && (now.wrapping_sub(app.last_touch) < 700 || now.wrapping_sub(app.edge_at) < 1500 || app.pan_drag.is_some())
+                    {
+                        continue;
+                    }
                     if app.back(api) {
                         return 0;
                     }

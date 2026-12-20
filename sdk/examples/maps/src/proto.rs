@@ -65,6 +65,15 @@ pub fn query(buf: &mut [u8; 1 + QUERY_MAX], text: &[u8]) -> usize {
     1 + n
 }
 
+/// Tells the phone where the middle of the view is (metres from its origin), so it can send roads for there.
+pub fn view(buf: &mut [u8; 5], x: i32, y: i32) -> &[u8] {
+    let (x, y) = (x.clamp(-32000, 32000) as i16, y.clamp(-32000, 32000) as i16);
+    buf[0] = b'V';
+    buf[1..3].copy_from_slice(&x.to_le_bytes());
+    buf[3..5].copy_from_slice(&y.to_le_bytes());
+    &buf[..]
+}
+
 pub fn stop(buf: &mut [u8; 2]) -> &[u8] {
     *buf = [b'X', 0];
     &buf[..1]
@@ -462,6 +471,12 @@ mod tests {
         // a shorter list shrinks it
         s.apply(&parse(&pl(0, 1, b"Gym")).unwrap());
         assert_eq!((s.n_places, s.places[0].name()), (1, "Gym"));
+    }
+
+    #[test]
+    fn view_request_carries_signed_metres() {
+        let mut b = [0u8; 5];
+        assert_eq!(view(&mut b, 300, -300), &[b'V', 0x2C, 0x01, 0xD4, 0xFE]);
     }
 
     #[test]
