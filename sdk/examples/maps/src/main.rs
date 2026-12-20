@@ -108,6 +108,8 @@ mod device {
         /// The turn distance as the phone sent it, which is counted down from.
         turn_dist: u16,
         turn_seen: u8,
+        /// When the screen was last touched.
+        last_touch: u32,
     }
 
     #[derive(Clone, Copy)]
@@ -503,11 +505,28 @@ mod device {
         }
 
         fn crown(&mut self, api: &Api, delta: i32) {
+            let up = delta > 0;
+            // a finger on the glass can show up as crown turns: only the real crown zooms the map
+            let touched = self.pan_drag.is_some() || api.now().wrapping_sub(self.last_touch) < 500;
             match self.scr {
                 Scr::Places if self.st.n_places > 0 => {
                     let n = (self.sel as i32 + delta.signum()).clamp(0, self.st.n_places as i32 - 1) as usize;
                     if n != self.sel {
                         self.sel = n;
+                        self.paint(api);
+                    }
+                }
+                Scr::Follow if !touched => {
+                    let z = (self.zoom as i32 + if up { 1 } else { -1 }).clamp(0, FOLLOW_SCALE.len() as i32 - 1) as usize;
+                    if z != self.zoom {
+                        self.zoom = z;
+                        self.paint(api);
+                    }
+                }
+                Scr::Over if !touched => {
+                    let z = (self.over_zoom as i32 + if up { 1 } else { -1 }).clamp(0, OVER_ZOOM.len() as i32 - 1) as usize;
+                    if z != self.over_zoom {
+                        self.over_zoom = z;
                         self.paint(api);
                     }
                 }
@@ -545,6 +564,7 @@ mod device {
             lite: false,
             turn_dist: 0,
             turn_seen: 0,
+            last_touch: 0,
         };
         app.paint(api);
         loop {
@@ -581,6 +601,9 @@ mod device {
                 wait = wait.min((due.wrapping_sub(now) as i32).max(1) as u32);
             }
             let Some(ev) = api.event(wait) else { continue };
+            if matches!(ev.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
+                app.last_touch = api.now();
+            }
             match ev.kind {
                 MESSAGE => {
                     if app.drain(api, &mut motor) {
