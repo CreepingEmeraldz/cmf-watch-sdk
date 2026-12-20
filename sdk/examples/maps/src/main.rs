@@ -21,6 +21,7 @@ fn main() {}
 #[cfg(any(target_os = "none", wp2_sim))]
 mod device {
     use crate::geo::{Scene, View};
+    use crate::geo;
     use crate::glide::Glide;
     use crate::kbd::{self, Draft, Key, Kind, Layer, MAX_KEYS};
     use crate::proto::{self, Store};
@@ -38,6 +39,8 @@ mod device {
     static mut DRAFT: Draft = Draft::new();
 
     const HELLO_MS: u32 = 4000;
+    /// The first few asks come quickly: the phone is usually listening, and one lost ask should not cost seconds.
+    const HELLO_FIRST_MS: u32 = 1200;
     /// Following: px per metre in 1/256, crown steps through these.
     const FOLLOW_SCALE: [i32; 3] = [154, 256, 410];
     /// Overview zoom steps on top of the fit-everything scale.
@@ -204,14 +207,14 @@ mod device {
                 Scr::Failed => ui::failed(api, st.arg),
                 Scr::Turn => ui::turn_view(api, st),
                 Scr::Follow => {
-                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, lite: self.lite, me: st.have_pos.then_some((((PUCK.0 + self.pan.0) * 16, (PUCK.1 + self.pan.1) * 16), 0)) };
+                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, lite: self.lite, passed: geo::route_passed(st.live.ways(), self.glide.x >> 8, self.glide.y >> 8), me: st.have_pos.then_some((((PUCK.0 + self.pan.0) * 16, (PUCK.1 + self.pan.1) * 16), 0)) };
                     ui::map(api, &sc);
                     ui::follow_overlay(api, st, self.pan != (0, 0));
                 }
                 Scr::Over => {
                     let v = self.view_over();
                     let at = v.at16(self.glide.x >> 4, self.glide.y >> 4);
-                    let sc = Scene { view: v, geo: &st.live, overview: true, route: true, lite: self.lite, me: st.have_pos.then_some((at, (self.glide.h + 8) >> 4)) };
+                    let sc = Scene { view: v, geo: &st.live, overview: true, route: true, lite: self.lite, passed: geo::overview_passed(st.live.overview(), self.glide.x >> 8, self.glide.y >> 8), me: st.have_pos.then_some((at, (self.glide.h + 8) >> 4)) };
                     ui::map(api, &sc);
                     ui::overview_overlay(api, st);
                 }
@@ -245,7 +248,7 @@ mod device {
             let mut b = [0u8; 2];
             let ok = api.send(proto::hello(&mut b)) == 0;
             self.tries = self.tries.saturating_add(1);
-            let gap = if self.tries >= 8 { 15000 } else if ok { HELLO_MS } else { 3000 };
+            let gap = if self.tries >= 8 { 15000 } else if !ok { 1500 } else if self.tries < 4 { HELLO_FIRST_MS } else { HELLO_MS };
             self.hello_at = Some(now.wrapping_add(gap));
         }
 
@@ -256,6 +259,7 @@ mod device {
             let was = self.st.state;
             let mut forced = false;
             let (kind, angle, name_differs) = (self.st.turn.kind, self.st.turn.angle, self.st.turn.name().len());
+            let had_turn = self.st.turn.valid;
             while let Some(m) = api.recv(&mut buf) {
                 let Some(h) = proto::parse(m) else { continue };
                 // a search can start and finish between two looks at the state: its end still counts as a change
@@ -312,10 +316,10 @@ mod device {
                 }
                 dirty = true;
             }
-            // a new instruction buzzes once
+            // the first instruction of a trip gets the full buzz; after that a new one is one short tick
             let t = &self.st.turn;
             if self.driving() && t.valid && (t.kind != kind || t.angle != angle || t.name().len() != name_differs) {
-                motor.play(haptic::ALERT);
+                motor.play(if had_turn { haptic::TICK } else { haptic::ALERT });
             }
             self.sel = self.sel.min(self.st.n_places.saturating_sub(1));
             dirty
@@ -499,26 +503,11 @@ mod device {
         }
 
         fn crown(&mut self, api: &Api, delta: i32) {
-            let up = delta > 0;
             match self.scr {
                 Scr::Places if self.st.n_places > 0 => {
                     let n = (self.sel as i32 + delta.signum()).clamp(0, self.st.n_places as i32 - 1) as usize;
                     if n != self.sel {
                         self.sel = n;
-                        self.paint(api);
-                    }
-                }
-                Scr::Follow => {
-                    let z = (self.zoom as i32 + if up { 1 } else { -1 }).clamp(0, FOLLOW_SCALE.len() as i32 - 1) as usize;
-                    if z != self.zoom {
-                        self.zoom = z;
-                        self.paint(api);
-                    }
-                }
-                Scr::Over => {
-                    let z = (self.over_zoom as i32 + if up { 1 } else { -1 }).clamp(0, OVER_ZOOM.len() as i32 - 1) as usize;
-                    if z != self.over_zoom {
-                        self.over_zoom = z;
                         self.paint(api);
                     }
                 }

@@ -13,6 +13,8 @@ pub const GROUND: Rgb = Rgb(11, 13, 16);
 pub const MINOR: Rgb = Rgb(38, 43, 50);
 pub const MAJOR: Rgb = Rgb(57, 64, 74);
 pub const ROUTE: Rgb = Rgb(94, 234, 212);
+/// The part of the route you have already driven.
+pub const PASSED: Rgb = Rgb(44, 98, 94);
 
 /// Degrees to sin and cos in Q14.
 pub fn sin_cos(deg: i32) -> (i32, i32) {
@@ -201,6 +203,8 @@ pub struct Scene<'a> {
     pub route: bool,
     /// Leave out the smallest streets: the watch is too slow to draw them while the map moves.
     pub lite: bool,
+    /// How many segments of the route lie behind you (they are drawn dim).
+    pub passed: usize,
     /// You: where, and which way you face on the screen (degrees clockwise from up).
     pub me: Option<((i32, i32), i32)>,
 }
@@ -224,25 +228,27 @@ pub fn render(band: &mut Band, sc: &Scene) {
         if sc.overview {
             let pts = sc.geo.overview();
             for pass in 0..2 {
-                for w in pts.windows(2) {
+                for (i, w) in pts.windows(2).enumerate() {
                     let (a, b) = (v.at(w[0].0 as i32 * 8, w[0].1 as i32 * 8), v.at(w[1].0 as i32 * 8, w[1].1 as i32 * 8));
                     if pass == 0 {
                         band.seg(a, b, casing, GROUND);
                     } else {
-                        band.seg(a, b, route, ROUTE);
+                        band.seg(a, b, route, if i < sc.passed { PASSED } else { ROUTE });
                     }
                 }
             }
         } else {
             for pass in 0..2 {
+                let mut i = 0;
                 proto::for_each_segment(ways, |k, a, b| {
                     if k == WAY_ROUTE {
                         let (a, b) = (v.at(a.0, a.1), v.at(b.0, b.1));
                         if pass == 0 {
                             band.seg(a, b, casing, GROUND);
                         } else {
-                            band.seg(a, b, route, ROUTE);
+                            band.seg(a, b, route, if i < sc.passed { PASSED } else { ROUTE });
                         }
+                        i += 1;
                     }
                 });
             }
@@ -257,6 +263,43 @@ pub fn render(band: &mut Band, sc: &Scene) {
         band.disc(at, 11 * 16, ROUTE, 16);
         band.disc(at, 7 * 16, Rgb(255, 255, 255), 16);
     }
+}
+
+/// Squared distance from (px, py) to the segment a-b, metres.
+fn seg_d2(px: i64, py: i64, a: (i64, i64), b: (i64, i64)) -> i64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 == 0 { 0 } else { (((px - a.0) * dx + (py - a.1) * dy) * 256 / len2).clamp(0, 256) };
+    let (cx, cy) = (a.0 + dx * t / 256, a.1 + dy * t / 256);
+    (px - cx) * (px - cx) + (py - cy) * (py - cy)
+}
+
+/// How many segments of the route (in the detailed ways) are behind the position (x, y) in metres: the ones before
+/// the segment you are nearest to.
+pub fn route_passed(ways: &[u8], x: i32, y: i32) -> usize {
+    let (mut i, mut best, mut at) = (0usize, i64::MAX, 0usize);
+    proto::for_each_segment(ways, |k, a, b| {
+        if k == WAY_ROUTE {
+            let d = seg_d2(x as i64, y as i64, (a.0 as i64, a.1 as i64), (b.0 as i64, b.1 as i64));
+            if d < best {
+                (best, at) = (d, i);
+            }
+            i += 1;
+        }
+    });
+    at
+}
+
+/// The same for the overview line (points in 8 m units).
+pub fn overview_passed(pts: &[(i16, i16)], x: i32, y: i32) -> usize {
+    let (mut best, mut at) = (i64::MAX, 0usize);
+    for (i, w) in pts.windows(2).enumerate() {
+        let d = seg_d2(x as i64, y as i64, (w[0].0 as i64 * 8, w[0].1 as i64 * 8), (w[1].0 as i64 * 8, w[1].1 as i64 * 8));
+        if d < best {
+            (best, at) = (d, i);
+        }
+    }
+    at
 }
 
 #[cfg(test)]
