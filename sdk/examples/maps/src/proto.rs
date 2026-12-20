@@ -220,6 +220,10 @@ pub struct Store {
     pub y: i32,
     pub hdg: u16,
     pub speed: u8,
+    /// Bumped by every position, every new map set and every turn message, so the screen can tell what is new.
+    pub pos_seq: u8,
+    pub map_seq: u8,
+    pub turn_seq: u8,
     pub turn: Turn,
     pub then: Turn,
     pub have_stats: bool,
@@ -245,6 +249,9 @@ impl Store {
             y: 0,
             hdg: 0,
             speed: 0,
+            pos_seq: 0,
+            map_seq: 0,
+            turn_seq: 0,
             turn: Turn::EMPTY,
             then: Turn::EMPTY,
             have_stats: false,
@@ -285,14 +292,17 @@ impl Store {
             }
             Host::End => {
                 core::mem::swap(&mut self.live, &mut self.stage);
+                self.map_seq = self.map_seq.wrapping_add(1);
                 self.stage.clear();
                 true
             }
             Host::Pos { x, y, hdg, spd } => {
                 (self.x, self.y, self.hdg, self.speed, self.have_pos) = (x as i32, y as i32, hdg, spd, true);
+                self.pos_seq = self.pos_seq.wrapping_add(1);
                 true
             }
             Host::Turn { then, kind, angle, dist, name } => {
+                self.turn_seq = self.turn_seq.wrapping_add(1);
                 let mut t = Turn { valid: true, kind, angle: angle as i16 * 2, dist, len: 0, name: [0; STREET_MAX] };
                 t.len = text(&mut t.name, name);
                 if then {

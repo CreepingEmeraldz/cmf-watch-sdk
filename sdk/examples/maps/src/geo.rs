@@ -16,7 +16,12 @@ pub const ROUTE: Rgb = Rgb(94, 234, 212);
 
 /// Degrees to sin and cos in Q14.
 pub fn sin_cos(deg: i32) -> (i32, i32) {
-    let a = (deg.rem_euclid(360) * 65536 / 360) as u16;
+    sin_cos16(deg * 16)
+}
+
+/// The same for an angle in 1/16 degrees, so a turning map moves in small steps.
+pub fn sin_cos16(deg16: i32) -> (i32, i32) {
+    let a = (deg16.rem_euclid(360 * 16) as i64 * 65536 / (360 * 16)) as u16;
     (sin(a), cos(a))
 }
 
@@ -28,6 +33,9 @@ pub struct View {
     pub cy: i32,
     pub ax: i32,
     pub ay: i32,
+    /// A part of a metre on top of (`ax`, `ay`), in 1/16 m.
+    pub fx: i32,
+    pub fy: i32,
     pub s: i32,
     pub c: i32,
     pub scale: i32,
@@ -36,14 +44,28 @@ pub struct View {
 impl View {
     pub fn new(cx: i32, cy: i32, ax: i32, ay: i32, deg: i32, scale: i32) -> View {
         let (s, c) = sin_cos(deg);
-        View { cx, cy, ax, ay, s, c, scale }
+        View { cx, cy, ax, ay, fx: 0, fy: 0, s, c, scale }
+    }
+
+    /// Anchored at (`x16`, `y16`) in 1/16 m, turned by `deg16` in 1/16 degrees.
+    pub fn smooth(cx: i32, cy: i32, x16: i32, y16: i32, deg16: i32, scale: i32) -> View {
+        let (s, c) = sin_cos16(deg16);
+        View { cx, cy, ax: x16 >> 4, ay: y16 >> 4, fx: x16 & 15, fy: y16 & 15, s, c, scale }
+    }
+
+    /// Screen position in 1/16 px of a point given in 1/16 m.
+    pub fn at16(&self, x16: i32, y16: i32) -> (i32, i32) {
+        let (dx, dy) = ((x16 - self.ax * 16 - self.fx) as i64, (y16 - self.ay * 16 - self.fy) as i64);
+        let right = ((dx * self.c as i64 - dy * self.s as i64) >> 14) as i32;
+        let up = ((dx * self.s as i64 + dy * self.c as i64) >> 14) as i32;
+        (self.cx * 16 + (right * self.scale >> 8), self.cy * 16 - (up * self.scale >> 8))
     }
 
     /// Screen position in 1/16 px.
     pub fn at(&self, x: i32, y: i32) -> (i32, i32) {
         let (dx, dy) = (x - self.ax, y - self.ay);
-        let right = (dx * self.c - dy * self.s) >> 10; // metres * 16
-        let up = (dx * self.s + dy * self.c) >> 10;
+        let right = ((dx * self.c - dy * self.s) >> 10) - ((self.fx * self.c - self.fy * self.s) >> 14); // metres * 16
+        let up = ((dx * self.s + dy * self.c) >> 10) - ((self.fx * self.s + self.fy * self.c) >> 14);
         (self.cx * 16 + (right * self.scale >> 8), self.cy * 16 - (up * self.scale >> 8))
     }
 
@@ -177,6 +199,8 @@ pub struct Scene<'a> {
     /// The route as the detailed ways (following) or the whole overview line.
     pub overview: bool,
     pub route: bool,
+    /// Leave out the smallest streets: the watch is too slow to draw them while the map moves.
+    pub lite: bool,
     /// You: where, and which way you face on the screen (degrees clockwise from up).
     pub me: Option<((i32, i32), i32)>,
 }
@@ -187,6 +211,9 @@ pub fn render(band: &mut Band, sc: &Scene) {
     let (minor, major, casing, route) = widths(v.scale);
     let ways = sc.geo.ways();
     for (want, hw, col) in [(WAY_MINOR, minor, MINOR), (WAY_MAJOR, major, MAJOR)] {
+        if sc.lite && want == WAY_MINOR {
+            continue;
+        }
         proto::for_each_segment(ways, |k, a, b| {
             if k == want {
                 band.seg(v.at(a.0, a.1), v.at(b.0, b.1), hw, col);

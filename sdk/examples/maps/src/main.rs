@@ -7,6 +7,8 @@ mod font_data;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod geo;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod glide;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod kbd;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod proto;
@@ -19,6 +21,7 @@ fn main() {}
 #[cfg(any(target_os = "none", wp2_sim))]
 mod device {
     use crate::geo::{Scene, View};
+    use crate::glide::Glide;
     use crate::kbd::{self, Draft, Key, Kind, Layer, MAX_KEYS};
     use crate::proto::{self, Store};
     use crate::ui;
@@ -41,6 +44,8 @@ mod device {
     const OVER_ZOOM: [i32; 6] = [256, 320, 400, 500, 625, 780];
     const PUCK: (i32, i32) = (233, 300);
     const PRESS_MS: u32 = 90;
+    /// Least time between two frames of a moving map.
+    const FRAME_GAP_MS: u32 = 20;
     const BACK_FIRST_MS: u32 = 450;
     const BACK_REPEAT_MS: u32 = 90;
 
@@ -91,6 +96,15 @@ mod device {
         /// How far a finger has pushed the map from where it follows you, in px.
         pan: (i32, i32),
         pan_drag: Option<PanDrag>,
+        /// Where the map is drawn between fixes.
+        glide: Glide,
+        /// When the next frame of movement is due, while there is movement.
+        anim_due: Option<u32>,
+        /// The smallest streets are left out while moving, when frames take too long.
+        lite: bool,
+        /// The turn distance as the phone sent it, which is counted down from.
+        turn_dist: u16,
+        turn_seen: u8,
     }
 
     #[derive(Clone, Copy)]
@@ -117,12 +131,14 @@ mod device {
         }
 
         fn view_follow(&self) -> View {
-            View::new(PUCK.0 + self.pan.0, PUCK.1 + self.pan.1, self.st.x, self.st.y, self.st.hdg as i32, FOLLOW_SCALE[self.zoom])
+            let g = &self.glide;
+            View::smooth(PUCK.0 + self.pan.0, PUCK.1 + self.pan.1, g.x >> 4, g.y >> 4, g.h, FOLLOW_SCALE[self.zoom])
         }
 
         /// The whole route (and you) in view, north up; zoomed in from there about your position.
         fn view_over(&self) -> View {
-            let (mut lx, mut hx, mut ly, mut hy) = (self.st.x, self.st.x, self.st.y, self.st.y);
+            let (px, py) = (self.glide.x >> 8, self.glide.y >> 8);
+            let (mut lx, mut hx, mut ly, mut hy) = (px, px, py, py);
             for p in self.st.live.overview() {
                 let (x, y) = (p.0 as i32 * 8, p.1 as i32 * 8);
                 (lx, hx, ly, hy) = (lx.min(x), hx.max(x), ly.min(y), hy.max(y));
@@ -131,11 +147,48 @@ mod device {
             let fit = (300 * 256 / span).clamp(6, 1024);
             let k = self.over_zoom;
             let scale = fit * OVER_ZOOM[k] / 256;
-            let (ax, ay) = if k == 0 { ((lx + hx) / 2, (ly + hy) / 2) } else { (self.st.x, self.st.y) };
-            View::new(233 + self.pan.0, 233 + self.pan.1, ax, ay, 0, scale)
+            let (ax, ay) = if k == 0 { ((lx + hx) * 8, (ly + hy) * 8) } else { (self.glide.x >> 4, self.glide.y >> 4) };
+            View::smooth(233 + self.pan.0, 233 + self.pan.1, ax, ay, 0, scale)
+        }
+
+        /// One frame of a moving map: where it is now, then the picture. Asks for another while it moves.
+        fn frame(&mut self, api: &Api) {
+            let t0 = api.now();
+            let moving = self.glide.step(self.st, t0);
+            self.paint(api);
+            let took = api.now().wrapping_sub(t0);
+            // frames that take this long leave no time to glide: draw less, then more again once it stands still
+            if took > 280 {
+                self.lite = true;
+            } else if !moving {
+                self.lite = false;
+            }
+            self.anim_due = if moving && self.pan_drag.is_none() { Some(api.now().wrapping_add(FRAME_GAP_MS)) } else { None };
+        }
+
+        /// The phone has sent something while a map is showing.
+        fn map_msg(&mut self, api: &Api) {
+            self.glide.fix(self.st, api.now());
+            if self.anim_due.is_none() {
+                self.anim_due = Some(api.now());
+            }
         }
 
         fn paint(&mut self, api: &Api) {
+            if self.st.turn_seq != self.turn_seen {
+                self.turn_seen = self.st.turn_seq;
+                self.turn_dist = self.st.turn.dist;
+            }
+            if matches!(self.scr, Scr::Follow | Scr::Over | Scr::Turn) {
+                if self.scr == Scr::Turn {
+                    self.glide.step(self.st, api.now());
+                } else {
+                    self.glide.fix(self.st, api.now());
+                }
+                self.st.turn.dist = self.glide.countdown(self.turn_dist);
+            } else {
+                self.glide.reset();
+            }
             let st = &*self.st;
             match self.scr {
                 Scr::Places => ui::places(api, st, self.sel, self.status(), self.results),
@@ -151,14 +204,14 @@ mod device {
                 Scr::Failed => ui::failed(api, st.arg),
                 Scr::Turn => ui::turn_view(api, st),
                 Scr::Follow => {
-                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, me: st.have_pos.then_some((((PUCK.0 + self.pan.0) * 16, (PUCK.1 + self.pan.1) * 16), 0)) };
+                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, lite: self.lite, me: st.have_pos.then_some((((PUCK.0 + self.pan.0) * 16, (PUCK.1 + self.pan.1) * 16), 0)) };
                     ui::map(api, &sc);
                     ui::follow_overlay(api, st, self.pan != (0, 0));
                 }
                 Scr::Over => {
                     let v = self.view_over();
-                    let at = v.at(st.x, st.y);
-                    let sc = Scene { view: v, geo: &st.live, overview: true, route: true, me: st.have_pos.then_some((at, st.hdg as i32)) };
+                    let at = v.at16(self.glide.x >> 4, self.glide.y >> 4);
+                    let sc = Scene { view: v, geo: &st.live, overview: true, route: true, lite: self.lite, me: st.have_pos.then_some((at, (self.glide.h + 8) >> 4)) };
                     ui::map(api, &sc);
                     ui::overview_overlay(api, st);
                 }
@@ -498,6 +551,11 @@ mod device {
             drag: None,
             pan: (0, 0),
             pan_drag: None,
+            glide: Glide::new(),
+            anim_due: None,
+            lite: false,
+            turn_dist: 0,
+            turn_seen: 0,
         };
         app.paint(api);
         loop {
@@ -522,15 +580,27 @@ mod device {
             if app.pressed.is_some() && after(now, app.press_end) {
                 app.release(api);
             }
+            if app.anim_due.is_some_and(|t| after(now, t)) {
+                if matches!(app.scr, Scr::Follow | Scr::Over) {
+                    app.frame(api);
+                } else {
+                    app.anim_due = None;
+                }
+            }
             let mut wait = motor.wait().unwrap_or(u32::MAX);
-            for due in [app.hello_at, app.bk_next, app.pressed.map(|_| app.press_end)].into_iter().flatten() {
+            for due in [app.hello_at, app.bk_next, app.pressed.map(|_| app.press_end), app.anim_due].into_iter().flatten() {
                 wait = wait.min((due.wrapping_sub(now) as i32).max(1) as u32);
             }
             let Some(ev) = api.event(wait) else { continue };
             match ev.kind {
                 MESSAGE => {
                     if app.drain(api, &mut motor) {
-                        app.paint(api);
+                        if matches!(app.scr, Scr::Follow | Scr::Over) {
+                            // the next frame draws it, from where the map was
+                            app.map_msg(api);
+                        } else {
+                            app.paint(api);
+                        }
                     }
                 }
                 TOUCH_DOWN if app.scr == Scr::Places && app.st.n_places > 0 => {
