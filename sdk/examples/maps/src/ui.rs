@@ -7,7 +7,7 @@ use crate::kbd::{Draft, Key, Kind, Layer, layer_label};
 use crate::proto::{self, Store, Turn};
 use cmf_wp2_app::Api;
 use cmf_wp2_ui::color::Rgb;
-use cmf_wp2_ui::draw::{disc, line, rrect};
+use cmf_wp2_ui::draw::{disc, rrect};
 
 pub const BG: Rgb = Rgb(0, 0, 0);
 pub const CARD: Rgb = Rgb(28, 28, 33);
@@ -116,11 +116,56 @@ pub fn clock(hh: u8, mm: u8) -> Line {
     if mm < 10 { l.s("0").num(mm as u32) } else { l.num(mm as u32) }
 }
 
-fn thick(api: &Api, a: (i32, i32), b: (i32, i32), w: i32, c: Rgb, bg: Rgb) {
-    let mut s = api;
-    line(&mut s, a.0, a.1, b.0, b.1, w, c, bg);
-    disc(&mut s, a.0, a.1, w / 2, c, bg);
-    disc(&mut s, b.0, b.1, w / 2, c, bg);
+// Icons are drawn with the map's smoothing rasterizer, not from stacked discs and lines: every edge is anti-aliased and
+// joints are clean. They sit on a flat colour (`bg`), so each icon is drawn into that colour and put on the screen.
+
+/// Draws `f` on a flat `bg` over (x, y, w, h) and puts it on the screen, a band at a time.
+fn glyph(api: &Api, (x, y, w, h): (i32, i32, i32, i32), bg: Rgb, f: &dyn Fn(&mut Band)) {
+    let (x0, x1, y0, y1) = (x.max(0), (x + w).min(W), y.max(0), (y + h).min(466));
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let cw = x1 - x0;
+    let buf = unsafe { &mut *(&raw mut BAND) };
+    let mut ys = y0;
+    while ys < y1 {
+        let rows = BAND_H.min(y1 - ys);
+        {
+            let mut band = Band { px: &mut buf[..], y0: ys, rows };
+            band.fill(bg);
+            f(&mut band);
+        }
+        for r in 0..rows {
+            let s = (r * W + x0) as usize;
+            buf.copy_within(s..s + cw as usize, (r * cw) as usize);
+        }
+        api.pixels(&buf[..(cw * rows) as usize], x0 as i16, ys as i16, cw as u16, rows as u16);
+        ys += rows;
+    }
+}
+
+/// Pixel to the rasterizer's 1/16 px, at the pixel's centre.
+fn p16(p: (i32, i32)) -> (i32, i32) {
+    (p.0 * 16 + 8, p.1 * 16 + 8)
+}
+
+/// A line `w` px wide with round ends.
+fn ln(b: &mut Band, a: (i32, i32), c: (i32, i32), w: i32, col: Rgb) {
+    b.seg(p16(a), p16(c), w * 8, col);
+}
+
+fn dot(b: &mut Band, at: (i32, i32), r: i32, col: Rgb) {
+    b.disc(p16(at), r * 16, col, 16);
+}
+
+/// A ring of outer radius `r` and thickness `t` on flat `bg`.
+fn ring(b: &mut Band, at: (i32, i32), r: i32, t: i32, col: Rgb, bg: Rgb) {
+    dot(b, at, r, col);
+    dot(b, at, r - t, bg);
+}
+
+fn box_around(cx: i32, cy: i32, r: i32) -> (i32, i32, i32, i32) {
+    (cx - r, cy - r, 2 * r + 1, 2 * r + 1)
 }
 
 // ---------------------------------------------------------------- the map
@@ -143,25 +188,29 @@ pub fn map(api: &Api, sc: &Scene) {
 // ---------------------------------------------------------------- arrows and buttons
 
 /// The manoeuvre as an arrow: up the shaft, then out along `angle` (degrees, left negative). A flag for arriving.
-pub fn arrow(api: &Api, cx: i32, cy: i32, size: i32, t: &Turn, c: Rgb, bg: Rgb) {
+fn arrow_shapes(b: &mut Band, cx: i32, cy: i32, size: i32, t: &Turn, c: Rgb) {
     let w = (size / 7).max(3);
     if t.kind == proto::KIND_ARRIVE {
-        thick(api, (cx - size / 3, cy + size / 2), (cx - size / 3, cy - size / 2), w, c, bg);
-        thick(api, (cx - size / 3, cy - size / 2), (cx + size / 2, cy - size / 4), w, c, bg);
-        thick(api, (cx + size / 2, cy - size / 4), (cx - size / 3, cy), w, c, bg);
+        ln(b, (cx - size / 3, cy + size / 2), (cx - size / 3, cy - size / 2), w, c);
+        ln(b, (cx - size / 3, cy - size / 2), (cx + size / 2, cy - size / 4), w, c);
+        ln(b, (cx + size / 2, cy - size / 4), (cx - size / 3, cy), w, c);
         return;
     }
     let (s, co) = geo::sin_cos(t.angle as i32);
-    let dir = |deg: i32| geo::sin_cos(deg);
     let p = (cx, cy + size / 8);
     let e = (p.0 + size * s / 16384 * 3 / 4, p.1 - size * co / 16384 * 3 / 4);
-    thick(api, (cx, cy + size), p, w, c, bg);
-    thick(api, p, e, w, c, bg);
+    ln(b, (cx, cy + size), p, w, c);
+    ln(b, p, e, w, c);
     for side in [-35, 35] {
-        let (hs, hc) = dir(t.angle as i32 + 180 + side);
+        let (hs, hc) = geo::sin_cos(t.angle as i32 + 180 + side);
         let tip = (e.0 + size * hs / 16384 * 2 / 5, e.1 - size * hc / 16384 * 2 / 5);
-        thick(api, e, tip, w, c, bg);
+        ln(b, e, tip, w, c);
     }
+}
+
+pub fn arrow(api: &Api, cx: i32, cy: i32, size: i32, t: &Turn, c: Rgb, bg: Rgb) {
+    let r = size * 13 / 10 + size / 7 + 3;
+    glyph(api, (cx - r, cy + size / 8 - r, 2 * r + 1, r + size - size / 8 + size / 7 + 6), bg, &|b| arrow_shapes(b, cx, cy, size, t, c));
 }
 
 fn back_btn(api: &Api) {
@@ -170,8 +219,10 @@ fn back_btn(api: &Api) {
     let (cx, cy) = (x + w / 2, y + w / 2);
     disc(&mut s, cx, cy, w / 2, LINE, BG);
     disc(&mut s, cx, cy, w / 2 - 1, CARD, LINE);
-    thick(api, (cx + 5, cy - 11), (cx - 5, cy), 4, TEXT, CARD);
-    thick(api, (cx - 5, cy), (cx + 5, cy + 11), 4, TEXT, CARD);
+    glyph(api, box_around(cx, cy, 14), CARD, &|b| {
+        ln(b, (cx + 5, cy - 11), (cx - 5, cy), 4, TEXT);
+        ln(b, (cx - 5, cy), (cx + 5, cy + 11), 4, TEXT);
+    });
 }
 
 fn round_btn(api: &Api, r: (i32, i32, i32, i32)) -> (i32, i32) {
@@ -185,23 +236,23 @@ fn round_btn(api: &Api, r: (i32, i32, i32, i32)) -> (i32, i32) {
 /// The follow button: a navigation arrow while following, a locate sight on the overview.
 fn follow_btn(api: &Api, locate: bool) {
     let (cx, cy) = round_btn(api, NAV_BTN);
-    let mut s = api;
-    if locate {
-        disc(&mut s, cx, cy, 11, ACC, CARD);
-        disc(&mut s, cx, cy, 8, CARD, ACC);
-        disc(&mut s, cx, cy, 4, ACC, CARD);
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            thick(api, (cx + dx * 11, cy + dy * 11), (cx + dx * 17, cy + dy * 17), 3, ACC, CARD);
+    glyph(api, box_around(cx, cy, 19), CARD, &|b| {
+        if locate {
+            ring(b, (cx, cy), 11, 3, ACC, CARD);
+            dot(b, (cx, cy), 4, ACC);
+            for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+                ln(b, (cx + dx * 11, cy + dy * 11), (cx + dx * 17, cy + dy * 17), 3, ACC);
+            }
+        } else {
+            // a navigation arrow, filled and edged so its sides are smooth
+            let (a, bb, c, d) = ((cx, cy - 15), (cx + 11, cy + 13), (cx, cy + 7), (cx - 11, cy + 13));
+            b.tri([p16(a), p16(bb), p16(c)], ACC, 16);
+            b.tri([p16(a), p16(c), p16(d)], ACC, 16);
+            for (f, t) in [(a, bb), (bb, c), (c, d), (d, a)] {
+                ln(b, f, t, 3, ACC);
+            }
         }
-    } else {
-        // a navigation arrow, filled
-        let (a, b, c, d) = ((cx, cy - 15), (cx + 11, cy + 13), (cx, cy + 7), (cx - 11, cy + 13));
-        thick(api, a, b, 5, ACC, CARD);
-        thick(api, b, c, 5, ACC, CARD);
-        thick(api, c, d, 5, ACC, CARD);
-        thick(api, d, a, 5, ACC, CARD);
-        thick(api, (cx, cy - 6), (cx, cy + 4), 8, ACC, CARD);
-    }
+    });
 }
 
 fn pill(api: &Api, (x, y, w, h): (i32, i32, i32, i32), face: Rgb, edge: Option<Rgb>) {
@@ -254,22 +305,25 @@ fn lower(w: &'static str) -> &'static str {
 // ---------------------------------------------------------------- following
 
 /// `up`: the map has been drawn already; this puts the chip and buttons on it.
-pub fn follow_overlay(api: &Api, st: &Store) {
-    let mut s = api;
+pub fn follow_overlay(api: &Api, st: &Store, panned: bool) {
     let (x, y, w, h) = CHIP;
     pill(api, CHIP, CARD, Some(LINE));
     if st.state == proto::ST_REROUTING {
         font::draw_centre(api, &F22, x + w / 2, y + h / 2 + cap(&F22) / 2, "Rerouting...", AMBER, CARD);
     } else if st.turn.valid {
-        disc(&mut s, x + 31, y + h / 2, 22, BG, CARD);
-        arrow(api, x + 31, y + h / 2 - 6, 20, &st.turn, ACC, BG);
+        let (ax, ay) = (x + 31, y + h / 2);
+        glyph(api, box_around(ax, ay, 21), CARD, &|b| {
+            dot(b, (ax, ay), 21, BG);
+            arrow_shapes(b, ax, ay - 5, 15, &st.turn, ACC);
+        });
         let head = if st.turn.name().is_empty() { Line::new().s(word(&st.turn)) } else if st.turn.kind == proto::KIND_ARRIVE { Line::new().s("Arrive at ").s(st.turn.name()) } else { Line::new().s(word(&st.turn)).s(" onto ").s(st.turn.name()) };
         font::draw_fit(api, &F22, x + 66, y + 27, head.as_str(), w - 66 - 18, TEXT, CARD);
         font::draw(api, &F18, x + 66, y + 50, dist_m(st.turn.dist as u32).as_str(), ACC, CARD);
     } else {
         font::draw_centre(api, &F22, x + w / 2, y + h / 2 + cap(&F22) / 2, "Finding the way", DIM, CARD);
     }
-    follow_btn(api, false);
+    // pushed off you by a finger, the button is the way back
+    follow_btn(api, panned);
     eta(api, st);
 }
 
@@ -360,8 +414,10 @@ fn place_card(api: &Api, p: &proto::Place, (x, y, w, h): (i32, i32, i32, i32), f
     if focus {
         font::draw_fit(api, &F26, x + 28, y + 46, p.name(), w - 90, TEXT, CARD);
         font::draw_fit(api, &F22, x + 28, y + 80, sub.as_str(), w - 90, DIM, CARD);
-        thick(api, (x + w - 44, y + h / 2 - 12), (x + w - 32, y + h / 2), 4, ACC, CARD);
-        thick(api, (x + w - 32, y + h / 2), (x + w - 44, y + h / 2 + 12), 4, ACC, CARD);
+        glyph(api, (x + w - 52, y + h / 2 - 16, 26, 33), CARD, &|b| {
+            ln(b, (x + w - 44, y + h / 2 - 12), (x + w - 32, y + h / 2), 4, ACC);
+            ln(b, (x + w - 32, y + h / 2), (x + w - 44, y + h / 2 + 12), 4, ACC);
+        });
     } else {
         font::draw_fit(api, &F22, x + 26, y + 25, p.name(), w - 52, TEXT, CARD);
         font::draw_fit(api, &F18, x + 26, y + h - 11, sub.as_str(), w - 52, DIM, CARD);
@@ -377,10 +433,10 @@ pub fn search_rect(n_places: usize) -> (i32, i32, i32, i32) {
 }
 
 fn magnifier(api: &Api, cx: i32, cy: i32, c: Rgb, bg: Rgb) {
-    let mut s = api;
-    disc(&mut s, cx - 2, cy - 2, 9, c, bg);
-    disc(&mut s, cx - 2, cy - 2, 6, bg, c);
-    thick(api, (cx + 4, cy + 4), (cx + 11, cy + 11), 4, c, bg);
+    glyph(api, box_around(cx + 4, cy + 4, 15), bg, &|b| {
+        ring(b, (cx - 2, cy - 2), 9, 3, c, bg);
+        ln(b, (cx + 5, cy + 5), (cx + 11, cy + 11), 4, c);
+    });
 }
 
 fn search_pill(api: &Api, r: (i32, i32, i32, i32), label: &str) {
@@ -457,14 +513,18 @@ pub fn key(api: &Api, k: &Key, layer: Layer, pressed: bool) {
         Kind::Layer(to) => font::draw_centre(api, &F18, cx, cy + cap(&F18) / 2, layer_label(to), DIM, face),
         Kind::Shift => {
             let c = if layer == Layer::Upper { ACC } else { DIM };
-            thick(api, (cx, cy - 9), (cx - 9, cy + 1), 3, c, face);
-            thick(api, (cx, cy - 9), (cx + 9, cy + 1), 3, c, face);
-            thick(api, (cx, cy - 7), (cx, cy + 10), 3, c, face);
+            glyph(api, box_around(cx, cy, 13), face, &|b| {
+                ln(b, (cx, cy - 9), (cx - 9, cy + 1), 3, c);
+                ln(b, (cx, cy - 9), (cx + 9, cy + 1), 3, c);
+                ln(b, (cx, cy - 7), (cx, cy + 10), 3, c);
+            });
         }
         Kind::Back => {
-            thick(api, (cx - 10, cy), (cx + 10, cy), 3, fg, face);
-            thick(api, (cx - 10, cy), (cx - 2, cy - 8), 3, fg, face);
-            thick(api, (cx - 10, cy), (cx - 2, cy + 8), 3, fg, face);
+            glyph(api, box_around(cx, cy, 13), face, &|b| {
+                ln(b, (cx - 10, cy), (cx + 10, cy), 3, fg);
+                ln(b, (cx - 10, cy), (cx - 2, cy - 8), 3, fg);
+                ln(b, (cx - 10, cy), (cx - 2, cy + 8), 3, fg);
+            });
         }
         // the go key is a magnifier: it runs the search
         Kind::Send => magnifier(api, cx - 1, cy - 1, fg, face),
@@ -488,8 +548,10 @@ pub fn searching(api: &Api, q: &str) {
 pub fn round_back(api: &Api) {
     let mut s = api;
     disc(&mut s, 64, 106, 19, KEY, BG);
-    thick(api, (69, 97), (59, 106), 3, TEXT, KEY);
-    thick(api, (59, 106), (69, 115), 3, TEXT, KEY);
+    glyph(api, (52, 94, 22, 25), KEY, &|b| {
+        ln(b, (69, 97), (59, 106), 3, TEXT);
+        ln(b, (59, 106), (69, 115), 3, TEXT);
+    });
 }
 
 // ---------------------------------------------------------------- the rest
@@ -503,11 +565,11 @@ pub fn routing(api: &Api, to: &str) {
 
 pub fn arrived(api: &Api, to: &str) {
     clear(api);
-    let mut s = api;
-    disc(&mut s, 233, 150, 66, ACC, BG);
-    disc(&mut s, 233, 150, 59, BG, ACC);
-    thick(api, (208, 152), (226, 170), 8, ACC, BG);
-    thick(api, (226, 170), (260, 128), 8, ACC, BG);
+    glyph(api, box_around(233, 150, 68), BG, &|b| {
+        ring(b, (233, 150), 66, 7, ACC, BG);
+        ln(b, (208, 152), (226, 170), 8, ACC);
+        ln(b, (226, 170), (260, 128), 8, ACC);
+    });
     font::draw_centre(api, &F26, 233, 262, "You have arrived", TEXT, BG);
     font::draw_centre(api, &F22, 233, 296, to, DIM, BG);
     pill(api, DONE_BTN, ACC, None);
@@ -520,7 +582,7 @@ pub fn failed(api: &Api, arg: u8) {
         1 => "Can't find your location. Check the phone's GPS.",
         2 => "Can't reach the route service. Is the phone online?",
         3 => "That place wasn't found. Check its address on the phone.",
-        4 => "Maps is turned off in the Watch Replies app on your phone.",
+        4 => "Maps is turned off in the Watch Companion app on your phone.",
         _ => "Something went wrong with the route.",
     };
     font::draw_centre(api, &F26, 233, 190, "No route", AMBER, BG);

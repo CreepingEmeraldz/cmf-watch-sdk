@@ -94,7 +94,7 @@ mod device {
             if self.synced {
                 "New notifications from your phone appear here."
             } else if self.tries >= 3 {
-                "Can't find the Watch Replies app on your phone. Open it and check Bluetooth."
+                "Can't find the Watch Companion app on your phone. Open it and check Bluetooth."
             } else {
                 "Waiting for your phone..."
             }
@@ -285,7 +285,7 @@ mod device {
                 self.deadline = now.wrapping_add(ACK_MS);
                 self.go(api, Scr::Sending, now);
             } else {
-                self.why = if rc == -107 { "Your phone isn't connected to the Watch Replies app." } else { "The watch couldn't hand it to your phone." };
+                self.why = if rc == -107 { "Your phone isn't connected to the Watch Companion app." } else { "The watch couldn't hand it to your phone." };
                 self.go(api, Scr::Failed, now);
             }
         }

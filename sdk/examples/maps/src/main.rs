@@ -88,14 +88,25 @@ mod device {
         tries: u8,
         awake: bool,
         drag: Option<Drag>,
+        /// How far a finger has pushed the map from where it follows you, in px.
+        pan: (i32, i32),
+        pan_drag: Option<PanDrag>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct PanDrag {
+        x: i32,
+        y: i32,
+        moved: bool,
+        painted: u32,
     }
 
     impl App {
         fn status(&self) -> &'static str {
             if self.st.synced {
-                "Add places in the Watch Replies app on your phone."
+                "Add places in the Watch Companion app on your phone."
             } else if self.tries >= 3 {
-                "Can't find the Watch Replies app on your phone. Open it and check Bluetooth and Maps."
+                "Can't find the Watch Companion app on your phone. Open it and check Bluetooth and Maps."
             } else {
                 "Waiting for your phone..."
             }
@@ -106,7 +117,7 @@ mod device {
         }
 
         fn view_follow(&self) -> View {
-            View::new(PUCK.0, PUCK.1, self.st.x, self.st.y, self.st.hdg as i32, FOLLOW_SCALE[self.zoom])
+            View::new(PUCK.0 + self.pan.0, PUCK.1 + self.pan.1, self.st.x, self.st.y, self.st.hdg as i32, FOLLOW_SCALE[self.zoom])
         }
 
         /// The whole route (and you) in view, north up; zoomed in from there about your position.
@@ -121,7 +132,7 @@ mod device {
             let k = self.over_zoom;
             let scale = fit * OVER_ZOOM[k] / 256;
             let (ax, ay) = if k == 0 { ((lx + hx) / 2, (ly + hy) / 2) } else { (self.st.x, self.st.y) };
-            View::new(233, 233, ax, ay, 0, scale)
+            View::new(233 + self.pan.0, 233 + self.pan.1, ax, ay, 0, scale)
         }
 
         fn paint(&mut self, api: &Api) {
@@ -140,9 +151,9 @@ mod device {
                 Scr::Failed => ui::failed(api, st.arg),
                 Scr::Turn => ui::turn_view(api, st),
                 Scr::Follow => {
-                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, me: st.have_pos.then_some(((PUCK.0 * 16, PUCK.1 * 16), 0)) };
+                    let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, me: st.have_pos.then_some((((PUCK.0 + self.pan.0) * 16, (PUCK.1 + self.pan.1) * 16), 0)) };
                     ui::map(api, &sc);
-                    ui::follow_overlay(api, st);
+                    ui::follow_overlay(api, st, self.pan != (0, 0));
                 }
                 Scr::Over => {
                     let v = self.view_over();
@@ -161,6 +172,8 @@ mod device {
         fn go(&mut self, api: &Api, scr: Scr) {
             self.scr = scr;
             self.drag = None;
+            self.pan = (0, 0);
+            self.pan_drag = None;
             self.pressed = None;
             self.bk_next = None;
             let want = self.driving() || matches!(scr, Scr::Keys | Scr::Searching);
@@ -301,8 +314,14 @@ mod device {
                         self.go(api, Scr::Turn);
                     } else if ui::in_rect(x, y, ui::NAV_BTN) {
                         motor.play(haptic::TICK);
-                        self.over_zoom = 0;
-                        self.go(api, Scr::Over);
+                        if self.pan != (0, 0) {
+                            // pushed away from you: the button brings you back
+                            self.pan = (0, 0);
+                            self.paint(api);
+                        } else {
+                            self.over_zoom = 0;
+                            self.go(api, Scr::Over);
+                        }
                     }
                 }
                 Scr::Over => {
@@ -477,6 +496,8 @@ mod device {
             tries: 0,
             awake: false,
             drag: None,
+            pan: (0, 0),
+            pan_drag: None,
         };
         app.paint(api);
         loop {
@@ -515,7 +536,31 @@ mod device {
                 TOUCH_DOWN if app.scr == Scr::Places && app.st.n_places > 0 => {
                     app.drag = Some(Drag { x: ev.x as i32, y: ev.y as i32, step_y: ev.y as i32, moved: false });
                 }
+                TOUCH_DOWN if matches!(app.scr, Scr::Follow | Scr::Over) => {
+                    app.pan_drag = Some(PanDrag { x: ev.x as i32, y: ev.y as i32, moved: false, painted: api.now() });
+                }
                 TOUCH_DOWN => app.touch(api, ev.x as i32, ev.y as i32, &mut motor),
+                TOUCH_MOVE if matches!(app.scr, Scr::Follow | Scr::Over) => {
+                    if let Some(mut d) = app.pan_drag.take() {
+                        let (x, y) = (ev.x as i32, ev.y as i32);
+                        if !d.moved && (x - d.x).abs().max((y - d.y).abs()) > 10 {
+                            d.moved = true;
+                            // the 10 px that decided it is not lost
+                        }
+                        if d.moved {
+                            app.pan = ((app.pan.0 + x - d.x).clamp(-420, 420), (app.pan.1 + y - d.y).clamp(-420, 420));
+                            d.x = x;
+                            d.y = y;
+                            // a redraw takes a moment: follow the finger at a steady pace, not once per event
+                            let now = api.now();
+                            if now.wrapping_sub(d.painted) >= 100 {
+                                d.painted = now;
+                                app.paint(api);
+                            }
+                        }
+                        app.pan_drag = Some(d);
+                    }
+                }
                 TOUCH_MOVE if app.scr == Scr::Places => {
                     if let Some(mut d) = app.drag.take() {
                         let y = ev.y as i32;
@@ -537,6 +582,14 @@ mod device {
                             d.step_y = d.step_y.clamp(y - 46, y + 46);
                         }
                         app.drag = Some(d);
+                    }
+                }
+                TOUCH_UP if app.pan_drag.is_some() => {
+                    let d = app.pan_drag.take().unwrap_or(PanDrag { x: 0, y: 0, moved: false, painted: 0 });
+                    if d.moved {
+                        app.paint(api);
+                    } else {
+                        app.touch(api, d.x, d.y, &mut motor);
                     }
                 }
                 TOUCH_UP => {
