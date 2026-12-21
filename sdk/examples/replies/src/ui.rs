@@ -123,15 +123,29 @@ fn photo(api: &Api, px: &[u16], cx: i32, cy: i32, r: i32) {
     }
 }
 
+/// Whether a notification has a circle beside its name: a person's (letter or photo), or the app's icon when it is not
+/// from a person and the icon has been announced. Anything else has none and the text uses the room.
+fn has_avatar(it: &Item) -> bool {
+    it.repliable() || it.who != 0
+}
+
 fn avatar(api: &Api, cx: i32, cy: i32, r: i32, it: &Item, bg: Rgb) {
+    if !has_avatar(it) {
+        return;
+    }
     if it.who != 0 && !unsafe { GLIDING } && r <= 32 {
         if let Some(px) = crate::avatar::store().get(it.who) {
             photo(api, px, cx, cy, r);
             return;
         }
     }
-    let title = it.title();
     let mut s = api;
+    if !it.repliable() {
+        // an app's icon is on its way (or the list is gliding): a plain disc holds the place, never a letter
+        disc(&mut s, cx, cy, r, LINE, bg);
+        return;
+    }
+    let title = it.title();
     let hue = title.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32)) as usize % AVATARS.len();
     disc(&mut s, cx, cy, r, AVATARS[hue], bg);
     let initial = title.bytes().find(|b| b.is_ascii_alphanumeric()).map_or(b'?', |b| b.to_ascii_uppercase());
@@ -198,7 +212,7 @@ fn card(api: &Api, it: &Item, (x, y, w, h): (i32, i32, i32, i32), focus: bool, n
     // the focused card has the picture beside the name and the text across its full width below
     let cy = if focus { y + 40 } else { y + h / 2 };
     avatar(api, x + 18 + r, cy, r, it, face);
-    let tx = x + 18 + 2 * r + 12;
+    let tx = x + 18 + if has_avatar(it) { 2 * r + 12 } else { 6 };
     let right = x + w - 20;
     let time = age_short(it.age_min(now));
     let tw = F18.width(time.as_str());
