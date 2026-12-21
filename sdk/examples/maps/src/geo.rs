@@ -215,7 +215,8 @@ pub struct Scene<'a> {
     /// Leave out the smallest streets: the watch is too slow to draw them while the map moves.
     pub lite: bool,
     /// How many segments of the route lie behind you (they are drawn dim).
-    pub passed: usize,
+    /// Segments of the route behind you, and how far along the next one you are (0..=256).
+    pub passed: (usize, i32),
     /// The end of the route, metres.
     pub dest: Option<(i32, i32)>,
     /// You: where, and which way you face on the screen (degrees clockwise from up).
@@ -246,7 +247,7 @@ pub fn render(band: &mut Band, sc: &Scene) {
                     if pass == 0 {
                         band.seg(a, b, casing, GROUND);
                     } else {
-                        band.seg(a, b, route, if i < sc.passed { PASSED } else { ROUTE });
+                        route_seg(band, a, b, route, i, sc.passed);
                     }
                 }
             }
@@ -259,7 +260,7 @@ pub fn render(band: &mut Band, sc: &Scene) {
                         if pass == 0 {
                             band.seg(a, b, casing, GROUND);
                         } else {
-                            band.seg(a, b, route, if i < sc.passed { PASSED } else { ROUTE });
+                            route_seg(band, a, b, route, i, sc.passed);
                         }
                         i += 1;
                     }
@@ -284,41 +285,54 @@ pub fn render(band: &mut Band, sc: &Scene) {
     }
 }
 
-/// Squared distance from (px, py) to the segment a-b, metres.
-fn seg_d2(px: i64, py: i64, a: (i64, i64), b: (i64, i64)) -> i64 {
+/// One segment of the route line: dim behind you, bright ahead, split where you are on it.
+fn route_seg(band: &mut Band<'_>, a: (i32, i32), b: (i32, i32), width: i32, i: usize, passed: (usize, i32)) {
+    if i < passed.0 {
+        band.seg(a, b, width, PASSED);
+    } else if i > passed.0 {
+        band.seg(a, b, width, ROUTE);
+    } else {
+        let p = (a.0 + (b.0 - a.0) * passed.1 / 256, a.1 + (b.1 - a.1) * passed.1 / 256);
+        band.seg(a, p, width, PASSED);
+        band.seg(p, b, width, ROUTE);
+    }
+}
+
+/// Squared distance from (px, py) to the segment a-b, metres, and how far along it the nearest point is (0..=256).
+fn seg_d2(px: i64, py: i64, a: (i64, i64), b: (i64, i64)) -> (i64, i32) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dy * dy;
     let t = if len2 == 0 { 0 } else { (((px - a.0) * dx + (py - a.1) * dy) * 256 / len2).clamp(0, 256) };
     let (cx, cy) = (a.0 + dx * t / 256, a.1 + dy * t / 256);
-    (px - cx) * (px - cx) + (py - cy) * (py - cy)
+    ((px - cx) * (px - cx) + (py - cy) * (py - cy), t as i32)
 }
 
 /// How many segments of the route (in the detailed ways) are behind the position (x, y) in metres: the ones before
 /// the segment you are nearest to.
-pub fn route_passed(ways: &[u8], x: i32, y: i32) -> usize {
-    let (mut i, mut best, mut at) = (0usize, i64::MAX, 0usize);
+pub fn route_passed(ways: &[u8], x: i32, y: i32) -> (usize, i32) {
+    let (mut i, mut best, mut at, mut frac) = (0usize, i64::MAX, 0usize, 0);
     proto::for_each_segment(ways, |k, a, b| {
         if k == WAY_ROUTE {
-            let d = seg_d2(x as i64, y as i64, (a.0 as i64, a.1 as i64), (b.0 as i64, b.1 as i64));
+            let (d, t) = seg_d2(x as i64, y as i64, (a.0 as i64, a.1 as i64), (b.0 as i64, b.1 as i64));
             if d < best {
-                (best, at) = (d, i);
+                (best, at, frac) = (d, i, t);
             }
             i += 1;
         }
     });
-    at
+    (at, frac)
 }
 
 /// The same for the overview line (points in 8 m units).
-pub fn overview_passed(pts: &[(i16, i16)], x: i32, y: i32) -> usize {
-    let (mut best, mut at) = (i64::MAX, 0usize);
+pub fn overview_passed(pts: &[(i16, i16)], x: i32, y: i32) -> (usize, i32) {
+    let (mut best, mut at, mut frac) = (i64::MAX, 0usize, 0);
     for (i, w) in pts.windows(2).enumerate() {
-        let d = seg_d2(x as i64, y as i64, (w[0].0 as i64 * 8, w[0].1 as i64 * 8), (w[1].0 as i64 * 8, w[1].1 as i64 * 8));
+        let (d, t) = seg_d2(x as i64, y as i64, (w[0].0 as i64 * 8, w[0].1 as i64 * 8), (w[1].0 as i64 * 8, w[1].1 as i64 * 8));
         if d < best {
-            (best, at) = (d, i);
+            (best, at, frac) = (d, i, t);
         }
     }
-    at
+    (at, frac)
 }
 
 #[cfg(test)]

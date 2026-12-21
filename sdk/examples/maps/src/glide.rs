@@ -2,7 +2,7 @@
 //! arrives the map would jump every few metres. Instead the watch keeps a drawn position that keeps
 //! moving at the last speed and heading, and is eased toward where the newest fix says you are.
 
-use crate::geo::sin_cos;
+use crate::geo::{sin_cos, sin_cos16};
 use crate::proto::Store;
 
 /// Fixes older than this are no longer extrapolated (the phone lost its signal, or it is stopped).
@@ -22,7 +22,80 @@ pub fn advance(kmh: i32, deg: i32, dt: i32) -> (i32, i32) {
     ((d * s as i64 >> 14) as i32, (d * c as i64 >> 14) as i32)
 }
 
+/// Heading and speed worked out from the watch's own GPS fixes (the watch GPS gives positions only). Nothing here is
+/// ever sent anywhere or kept: only the course is.
+pub struct Course {
+    anchor: Option<(i32, i32, u32)>,
+    pub hdg: u16,
+    pub kmh: u8,
+    at: u32,
+    have: bool,
+}
+
+/// A course older than this is no longer trusted (ms).
+const COURSE_FRESH_MS: u32 = 12_000;
+/// Moved at least this far (cm) since the anchor fix for a new course; GPS wanders a few metres standing still.
+const COURSE_MIN_CM: i64 = 600;
+/// Standing within that for this long means stopped (ms).
+const COURSE_STILL_MS: u32 = 10_000;
+
+/// Bearing of (east `dx`, north `dy`), clockwise from north, whole degrees (CORDIC, about 0.1 degree).
+pub fn bearing(dx: i64, dy: i64) -> u16 {
+    const ATAN: [i64; 12] = [2880, 1700, 898, 456, 229, 115, 57, 29, 14, 7, 4, 2]; // atan(2^-i) in 1/64 degree
+    let (mut x, mut y, mut a) = (dy, dx, 0i64);
+    if x < 0 {
+        // turn half way round first so the iteration converges
+        x = -x;
+        y = -y;
+        a = 180 * 64;
+    }
+    let mut z = 0i64;
+    for (i, t) in ATAN.iter().enumerate() {
+        let (nx, ny) = if y > 0 { (x + (y >> i), y - (x >> i)) } else { (x - (y >> i), y + (x >> i)) };
+        z += if y > 0 { *t } else { -*t };
+        (x, y) = (nx, ny);
+    }
+    (((a + z + 32) / 64).rem_euclid(360)) as u16
+}
+
+impl Course {
+    pub const fn new() -> Course {
+        Course { anchor: None, hdg: 0, kmh: 0, at: 0, have: false }
+    }
+
+    /// A GPS fix (1e-7 degrees) read at `now`.
+    pub fn feed(&mut self, lat_e7: i32, lon_e7: i32, now: u32) {
+        let Some((alat, alon, at)) = self.anchor else {
+            self.anchor = Some((lat_e7, lon_e7, now));
+            return;
+        };
+        let dt = now.wrapping_sub(at);
+        // 1e-7 degree is 1.1132 cm
+        let (_, cos) = sin_cos16((lat_e7 as i64 * 16 / 10_000_000) as i32);
+        let dy = (lat_e7 as i64 - alat as i64) * 11132 / 10000;
+        let dx = (lon_e7 as i64 - alon as i64) * 11132 / 10000 * cos as i64 >> 14;
+        let d = (dx * dx + dy * dy).isqrt();
+        if d >= COURSE_MIN_CM && dt > 0 {
+            self.hdg = bearing(dx, dy);
+            self.kmh = (d * 36 / dt as i64).clamp(0, 255) as u8;
+            self.at = now;
+            self.have = true;
+            self.anchor = Some((lat_e7, lon_e7, now));
+        } else if dt >= COURSE_STILL_MS {
+            self.kmh = 0;
+            self.at = now;
+            self.anchor = Some((lat_e7, lon_e7, now));
+        }
+    }
+
+    /// (heading, km/h) while the course is recent and the watch is moving.
+    pub fn moving(&self, now: u32) -> Option<(u16, u8)> {
+        (self.have && self.kmh >= 2 && now.wrapping_sub(self.at) < COURSE_FRESH_MS).then_some((self.hdg, self.kmh))
+    }
+}
+
 pub struct Glide {
+    pub course: Course,
     /// Where the map is drawn, in 1/256 m from the phone's origin.
     pub x: i32,
     pub y: i32,
@@ -40,7 +113,7 @@ pub struct Glide {
 
 impl Glide {
     pub const fn new() -> Glide {
-        Glide { x: 0, y: 0, h: 0, valid: false, last: 0, fix_at: 0, seen_pos: 0, seen_map: 0, seen_turn: 0, base: (0, 0) }
+        Glide { course: Course::new(), x: 0, y: 0, h: 0, valid: false, last: 0, fix_at: 0, seen_pos: 0, seen_map: 0, seen_turn: 0, base: (0, 0) }
     }
 
     /// Forget where we were: the next look starts from the newest fix.
@@ -78,7 +151,11 @@ impl Glide {
         self.last = now;
         let age = now.wrapping_sub(self.fix_at).min(STALE_MS * 4);
         let fresh = age < STALE_MS;
-        let (spd, hdg) = (st.speed as i32, st.hdg as i32);
+        // the watch's own GPS knows which way it points as soon as you walk; the phone only says so at driving speed
+        let (spd, hdg) = match self.course.moving(now) {
+            Some((h, k)) => ((st.speed as i32).max(k as i32), h as i32),
+            None => (st.speed as i32, st.hdg as i32),
+        };
         let (ex, ey) = if fresh { advance(spd, hdg, age as i32) } else { (0, 0) };
         let (tx, ty) = (st.x * 256 + ex, st.y * 256 + ey);
         if fresh {
@@ -130,6 +207,67 @@ mod tests {
         m[3..5].copy_from_slice(&y.to_le_bytes());
         m[5..7].copy_from_slice(&h.to_le_bytes());
         st.apply(&proto::parse(&m).unwrap());
+    }
+
+    #[test]
+    fn bearing_matches_the_compass() {
+        for (dx, dy, want) in [(0, 100, 0), (100, 0, 90), (0, -100, 180), (-100, 0, 270), (100, 100, 45), (-100, 100, 315), (100, -100, 135), (-173, -100, 240)] {
+            let b = bearing(dx, dy) as i32;
+            assert!(((b - want + 540) % 360 - 180).abs() <= 1, "{dx},{dy}: {b} vs {want}");
+        }
+    }
+
+    fn walk(c: &mut Course, secs: u32, north_e7: i32, east_e7: i32) {
+        let (mut lat, mut lon) = (-338_700_000, 1_512_100_000);
+        for s in 0..=secs {
+            c.feed(lat + north_e7 * s as i32, lon + east_e7 * s as i32, s * 1000);
+        }
+        let _ = (&mut lat, &mut lon);
+    }
+
+    #[test]
+    fn walking_gives_a_heading_from_the_watch_gps() {
+        // 1.4 m/s north is about 126 units of 1e-7 degree a second
+        let mut c = Course::new();
+        walk(&mut c, 12, 126, 0);
+        let (h, k) = c.moving(12_000).expect("moving");
+        assert!(h <= 1 || h >= 359, "{h}");
+        assert!((4..=6).contains(&k), "{k} km/h");
+        // east: the same ground speed is more degrees of longitude at this latitude
+        let mut c = Course::new();
+        walk(&mut c, 12, 0, 152);
+        let (h, _) = c.moving(12_000).expect("moving");
+        assert!((89..=91).contains(&h), "{h}");
+    }
+
+    #[test]
+    fn standing_still_does_not_invent_a_heading() {
+        let mut c = Course::new();
+        // wander a couple of metres either way
+        for s in 0..40u32 {
+            let w = if s % 2 == 0 { 100 } else { -100 };
+            c.feed(-338_700_000 + w, 1_512_100_000 - w, s * 1000);
+        }
+        assert!(c.moving(40_000).is_none());
+    }
+
+    #[test]
+    fn the_watch_heading_wins_over_a_stale_phone_one() {
+        let mut st = Store::new();
+        let mut g = Glide::new();
+        pos(&mut st, 0, 0, 0, 5); // phone: north, but walking pace gives it no bearing
+        g.step(&st, 0);
+        let (mut lat, lon) = (-338_700_000, 1_512_100_000);
+        for s in 0..12u32 {
+            lat += 0;
+            g.course.feed(lat, lon + 152 * s as i32, s * 1000);
+        }
+        let mut t = 12_000;
+        for _ in 0..100 {
+            t += 40;
+            g.step(&st, t);
+        }
+        assert!((g.h / 16 - 90).abs() <= 1, "turned to {}", g.h / 16);
     }
 
     #[test]

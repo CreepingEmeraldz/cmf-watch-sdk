@@ -28,7 +28,7 @@ mod device {
     use crate::ui;
     #[allow(unused_imports)]
     use crate::geo as _g;
-    use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+    use cmf_wp2_app::{Api, BUTTON, CROWN, GPS, MESSAGE, PAUSE, RESUME, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
     use cmf_wp2_ui::haptic::{self, Motor};
 
     cmf_wp2_app::entry!(main);
@@ -95,6 +95,8 @@ mod device {
         hello_at: Option<u32>,
         tries: u8,
         awake: bool,
+        /// The watch's GPS is on, for the heading (while a trip is shown only: it costs battery).
+        gps_on: bool,
         drag: Option<Drag>,
         /// How far a finger has pushed the map from where it follows you, in px.
         pan: (i32, i32),
@@ -274,7 +276,18 @@ mod device {
                 api.keep_screen_on(want);
                 self.awake = want;
             }
+            self.gps_sync(api);
             self.paint(api);
+        }
+
+        /// Turns the watch's GPS on while a trip is shown and off otherwise.
+        fn gps_sync(&mut self, api: &Api) {
+            let want = self.driving();
+            if want != self.gps_on {
+                // older loaders answer an error: the phone's heading is used then
+                api.gps(want);
+                self.gps_on = want;
+            }
         }
 
         fn hello(&mut self, api: &Api, now: u32) {
@@ -351,6 +364,7 @@ mod device {
                     api.keep_screen_on(want);
                     self.awake = want;
                 }
+                self.gps_sync(api);
                 dirty = true;
             }
             // the first instruction of a trip gets the full buzz; after that a new one is one short tick
@@ -593,6 +607,7 @@ mod device {
             hello_at: Some(api.now()),
             tries: 0,
             awake: false,
+            gps_on: false,
             drag: None,
             pan: (0, 0),
             pan_drag: None,
@@ -727,6 +742,16 @@ mod device {
                     }
                 }
                 CROWN => app.crown(api, ev.delta as i32),
+                GPS => {
+                    if let Some(f) = api.gps_fix() {
+                        if f.fix > 0 {
+                            app.glide.course.feed(f.lat_e7, f.lon_e7, api.now());
+                            if matches!(app.scr, Scr::Follow | Scr::Over) && app.anim_due.is_none() {
+                                app.anim_due = Some(api.now());
+                            }
+                        }
+                    }
+                }
                 BUTTON => {
                     // a swipe in from the edge is the back gesture: on the map it is more likely a slip than a wish to stop
                     let now = api.now();
@@ -743,7 +768,11 @@ mod device {
                     motor.off();
                     loop {
                         match api.event(u32::MAX).map(|e| e.kind) {
-                            Some(RESUME) => break,
+                            Some(RESUME) => {
+                                app.gps_on = false; // the loader turned it off for the pause
+                                app.gps_sync(api);
+                                break;
+                            }
                             Some(BUTTON) => return 0,
                             _ => {}
                         }
