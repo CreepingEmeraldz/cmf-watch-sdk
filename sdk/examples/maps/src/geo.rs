@@ -269,10 +269,19 @@ pub fn render(band: &mut Band, sc: &Scene) {
         }
     }
     if let Some((x, y)) = sc.dest {
-        let at = v.at(x, y);
-        band.disc(at, 17 * 16, Rgb(0, 0, 0), 8);
-        band.disc(at, 14 * 16, DEST, 16);
-        band.disc(at, 5 * 16, Rgb(255, 255, 255), 16);
+        // a map pin: the point is the place, the round head sits above it, always upright on the screen
+        let tip = v.at(x, y);
+        const R: i32 = 13 * 16;
+        const H: i32 = 29 * 16;
+        const N: i32 = 16;
+        let head = (tip.0, tip.1 - H);
+        for (grow, col) in [(24, Rgb(16, 16, 20)), (0, DEST)] {
+            for k in 0..=N {
+                let c = (head.0, head.1 + H * k / N);
+                band.disc(c, (R * (N - k) / N).max(20) + grow, col, 16);
+            }
+        }
+        band.disc(head, 5 * 16, Rgb(255, 255, 255), 16);
     }
     if let Some((at, face)) = sc.me {
         let (s, c) = sin_cos(face);
