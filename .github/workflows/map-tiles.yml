@@ -1,0 +1,33 @@
+name: map tiles
+run-name: map tiles
+on:
+  workflow_dispatch:
+    inputs:
+      area:
+        description: "Area as south,west,north,east (separate several with ;)"
+        required: true
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Build the squares
+        env:
+          AREA: ${{ inputs.area }}
+        run: node map-tiles/build.mjs "$AREA" out
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: out }
+      - id: pages
+        uses: actions/deploy-pages@v4
