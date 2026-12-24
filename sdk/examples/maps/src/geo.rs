@@ -7,7 +7,8 @@ use cmf_wp2_ui::color::Rgb;
 use cmf_wp2_ui::motion::{Q14, cos, isqrt, sin};
 
 pub const W: i32 = 466;
-pub const BAND_H: i32 = 16;
+/// Rows built at a time: the buffer is `W * BAND_H * 2` bytes of the app's 128 KiB.
+pub const BAND_H: i32 = 8;
 
 pub const GROUND: Rgb = Rgb(6, 8, 10);
 pub const PARK: Rgb = Rgb(17, 42, 28);
@@ -185,7 +186,14 @@ impl Band<'_> {
                     n += 1;
                 }
             }
-            xs[..n].sort_unstable();
+            // insertion sort: a row crosses a handful of edges, and the library sort costs kilobytes of the app
+            for i in 1..n {
+                let mut j = i;
+                while j > 0 && xs[j - 1] > xs[j] {
+                    xs.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
             let row = ((y - self.y0) * W) as usize;
             for s in xs[..n].chunks_exact(2) {
                 let (from, to) = (((s[0] + 7) >> 4).clamp(0, W), ((s[1] + 7) >> 4).clamp(0, W));
@@ -470,8 +478,8 @@ mod tests {
 
     #[test]
     fn a_line_paints_its_pixels_and_only_those() {
-        let mut buf = vec![0u16; (W * BAND_H) as usize];
-        let mut b = Band { px: &mut buf, y0: 32, rows: BAND_H };
+        let mut buf = vec![0u16; (W * 16) as usize];
+        let mut b = Band { px: &mut buf, y0: 32, rows: 16 };
         b.fill(GROUND);
         // horizontal line through the middle of row 40, 6 px wide
         b.seg((100 * 16, 40 * 16 + 8), (200 * 16, 40 * 16 + 8), 48, ROUTE);
@@ -505,8 +513,8 @@ mod tests {
 
     #[test]
     fn an_outline_is_filled_inside_only() {
-        let mut buf = vec![0u16; (W * BAND_H) as usize];
-        let mut b = Band { px: &mut buf, y0: 0, rows: BAND_H };
+        let mut buf = vec![0u16; (W * 16) as usize];
+        let mut b = Band { px: &mut buf, y0: 0, rows: 16 };
         b.fill(GROUND);
         // a square that runs off the left of the screen
         b.poly(&[(-100, 2 * 16), (50 * 16, 2 * 16), (50 * 16, 12 * 16), (-100, 12 * 16)], PARK);
@@ -536,13 +544,13 @@ mod tests {
 
     #[test]
     fn disc_and_tri_cover_their_centre() {
-        let mut buf = vec![0u16; (W * BAND_H) as usize];
-        let mut b = Band { px: &mut buf, y0: 0, rows: BAND_H };
+        let mut buf = vec![0u16; (W * 16) as usize];
+        let mut b = Band { px: &mut buf, y0: 0, rows: 16 };
         b.fill(GROUND);
         b.disc((100 * 16 + 8, 8 * 16 + 8), 5 * 16, ROUTE, 16);
         assert_eq!(buf[(8 * W + 100) as usize], ROUTE.rgb565());
         assert_eq!(buf[(8 * W + 108) as usize], GROUND.rgb565());
-        let mut b = Band { px: &mut buf, y0: 0, rows: BAND_H };
+        let mut b = Band { px: &mut buf, y0: 0, rows: 16 };
         b.tri([(300 * 16, 0), (320 * 16, 15 * 16), (280 * 16, 15 * 16)], ROUTE, 16);
         assert_eq!(buf[(10 * W + 300) as usize], ROUTE.rgb565());
         assert_eq!(buf[(2 * W + 250) as usize], GROUND.rgb565());

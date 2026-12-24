@@ -25,7 +25,7 @@ pub const VERSION: u8 = 2;
 pub const MAX_PLACES: usize = 6;
 pub const PLACE_MAX: usize = 18;
 pub const STREET_MAX: usize = 24;
-pub const WAYS_MAX: usize = 8192;
+pub const WAYS_MAX: usize = 6144;
 pub const LABEL_MAX: usize = 16;
 pub const LABEL_LEN: usize = 20;
 pub const OV_MAX: usize = 48;
@@ -500,7 +500,7 @@ mod tests {
     fn too_many_ways_are_dropped_whole() {
         let mut s = Store::new();
         let w = way(WAY_MINOR, (0, 0), &[(1, 1); 100]);
-        for _ in 0..90 {
+        for _ in 0..70 {
             s.apply(&parse(&msg(b'r', &w)).unwrap());
         }
         s.apply(&parse(b"e").unwrap());
