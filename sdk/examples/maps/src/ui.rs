@@ -20,6 +20,8 @@ pub const AMBER: Rgb = Rgb(251, 191, 36);
 pub const BODY: Rgb = Rgb(228, 228, 231);
 pub const KEY: Rgb = Rgb(32, 32, 38);
 pub const FNKEY: Rgb = Rgb(21, 21, 26);
+pub const PARK_TEXT: Rgb = Rgb(134, 214, 160);
+pub const WATER_TEXT: Rgb = Rgb(130, 186, 240);
 pub const PRESS: Rgb = Rgb(58, 58, 67);
 pub const FIELD: Rgb = Rgb(20, 20, 24);
 
@@ -182,6 +184,36 @@ pub fn map(api: &Api, sc: &Scene) {
         geo::render(&mut band, sc);
         api.pixels(&buf[..(W * rows) as usize], 0, y0 as i16, W as u16, rows as u16);
         y0 += rows;
+    }
+}
+
+/// The names, each on a small dark chip, and whose map it is. `attrib_y` is the baseline of that line; `avoid` is what
+/// else sits on the map.
+pub fn map_names(api: &Api, sc: &Scene, attrib_y: i32, avoid: &[geo::Rect]) {
+    if sc.geo.ways_len == 0 {
+        return;
+    }
+    let credit = "(c) OpenStreetMap";
+    let cw = F18.width(credit);
+    font::draw(api, &F18, 233 - cw / 2, attrib_y, credit, DIM, BG);
+    if sc.lite {
+        return;
+    }
+    let mut taken = [(0, 0, 0, 0); 8];
+    let n_taken = avoid.len().min(7);
+    taken[..n_taken].copy_from_slice(&avoid[..n_taken]);
+    taken[n_taken] = (233 - cw / 2, attrib_y - 16, cw, 22);
+    let labels = sc.geo.labels();
+    let (shown, n) = geo::place_labels(&sc.view, labels, &taken[..=n_taken], |s| F18.width(s));
+    let mut s = api;
+    for &(i, (x, y, w, h)) in &shown[..n] {
+        let fg = match labels[i].kind {
+            proto::LABEL_PARK => PARK_TEXT,
+            proto::LABEL_WATER => WATER_TEXT,
+            _ => BODY,
+        };
+        rrect(&mut s, x, y, w, h, 8, FIELD, BG);
+        font::draw(api, &F18, x + 8, y + h / 2 + cap(&F18) / 2, labels[i].name(), fg, FIELD);
     }
 }
 

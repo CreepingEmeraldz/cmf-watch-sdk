@@ -5,7 +5,9 @@
 //!
 //! Phone to watch (first byte, little-endian numbers):
 //!   `m`                                  start a new map set (roads around a new origin)
-//!   `r <ways...>`                        road and route ways, whole records only (see [`for_each_segment`])
+//!   `r <ways...>`                        road, route, path and water ways and park/water outlines, whole records only
+//!                                        (see [`for_each_record`]); an outline is always one record
+//!   `w kind u8, x i16, y i16, text`      a name on the map (`LABEL_*`), most important first
 //!   `v idx n (x i16, y i16)*`            overview route points, units of 8 m
 //!   `e`                                  the map set is complete: it replaces the old one
 //!   `p x i16, y i16, hdg u16, spd u8`    position, heading in degrees clockwise from north, speed in km/h
@@ -17,12 +19,15 @@
 //! `Q text` (search for a place; empty text asks for the saved places again). Results come back as `l` messages
 //! (mins 0 when only the distance is known) followed by `a ST_RESULTS`.
 
-pub const VERSION: u8 = 1;
+/// 2: the phone may send paths, water, parks and names.
+pub const VERSION: u8 = 2;
 
 pub const MAX_PLACES: usize = 6;
 pub const PLACE_MAX: usize = 18;
 pub const STREET_MAX: usize = 24;
-pub const WAYS_MAX: usize = 3072;
+pub const WAYS_MAX: usize = 8192;
+pub const LABEL_MAX: usize = 16;
+pub const LABEL_LEN: usize = 20;
 pub const OV_MAX: usize = 48;
 /// Longest search the keyboard takes.
 pub const QUERY_MAX: usize = 40;
@@ -46,6 +51,14 @@ pub const KIND_ROUNDABOUT: u8 = 2;
 pub const WAY_MINOR: u8 = 0;
 pub const WAY_MAJOR: u8 = 1;
 pub const WAY_ROUTE: u8 = 2;
+pub const WAY_PATH: u8 = 3;
+pub const WAY_CREEK: u8 = 4;
+pub const AREA_WATER: u8 = 5;
+pub const AREA_PARK: u8 = 6;
+
+pub const LABEL_STREET: u8 = 0;
+pub const LABEL_PARK: u8 = 1;
+pub const LABEL_WATER: u8 = 2;
 
 pub fn hello(buf: &mut [u8; 2]) -> &[u8] {
     *buf = [b'G', VERSION];
@@ -91,6 +104,7 @@ pub enum Host<'a> {
     Begin,
     Ways(&'a [u8]),
     Over { idx: u8, pts: &'a [u8] },
+    Name { kind: u8, x: i16, y: i16, text: &'a [u8] },
     End,
     Pos { x: i16, y: i16, hdg: u16, spd: u8 },
     Turn { then: bool, kind: u8, angle: i8, dist: u16, name: &'a [u8] },
@@ -106,6 +120,7 @@ pub fn parse(b: &[u8]) -> Option<Host<'_>> {
         b'r' if !r.is_empty() => Host::Ways(r),
         b'v' if r.len() >= 2 && r.len() >= 2 + 4 * r[1] as usize => Host::Over { idx: r[0], pts: &r[2..2 + 4 * r[1] as usize] },
         b'e' => Host::End,
+        b'w' if r.len() >= 6 => Host::Name { kind: r[0], x: i16le(r, 1), y: i16le(r, 3), text: &r[5..] },
         b'p' if r.len() >= 7 => Host::Pos { x: i16le(r, 0), y: i16le(r, 2), hdg: u16le(r, 4) % 360, spd: r[6] },
         b't' | b'n' if r.len() >= 4 => Host::Turn { then: op == b'n', kind: r[0], angle: r[1] as i8, dist: u16le(r, 2), name: &r[4..] },
         b's' if r.len() >= 6 => Host::Stats { mins: u16le(r, 0), dist: u16le(r, 2), hh: r[4], mm: r[5] },
@@ -115,25 +130,54 @@ pub fn parse(b: &[u8]) -> Option<Host<'_>> {
     })
 }
 
-/// Visits every segment of the ways in `buf` as (kind, from, to) in metres. A record is
+/// The points of one record, in metres.
+#[derive(Clone, Copy)]
+pub struct Points<'a> {
+    at: (i32, i32),
+    steps: &'a [u8],
+    first: bool,
+}
+
+impl Iterator for Points<'_> {
+    type Item = (i32, i32);
+
+    fn next(&mut self) -> Option<(i32, i32)> {
+        if self.first {
+            self.first = false;
+            return Some(self.at);
+        }
+        let [dx, dy, rest @ ..] = self.steps else { return None };
+        self.at = (self.at.0 + *dx as i8 as i32, self.at.1 + *dy as i8 as i32);
+        self.steps = rest;
+        Some(self.at)
+    }
+}
+
+/// Visits every record of the ways in `buf`: its kind and points. A record is
 /// `kind u8, n u8, x i16, y i16, then n-1 of (dx i8, dy i8)`. Stops at the first malformed record.
-pub fn for_each_segment(buf: &[u8], mut f: impl FnMut(u8, (i32, i32), (i32, i32))) {
+pub fn for_each_record(buf: &[u8], mut f: impl FnMut(u8, Points<'_>)) {
     let mut i = 0;
     while i + 6 <= buf.len() {
         let (kind, n) = (buf[i], buf[i + 1] as usize);
         if n < 2 || i + 6 + 2 * (n - 1) > buf.len() {
             return;
         }
-        let (mut x, mut y) = (i16le(buf, i + 2) as i32, i16le(buf, i + 4) as i32);
-        let mut j = i + 6;
-        for _ in 1..n {
-            let (nx, ny) = (x + buf[j] as i8 as i32, y + buf[j + 1] as i8 as i32);
-            f(kind, (x, y), (nx, ny));
-            (x, y) = (nx, ny);
-            j += 2;
-        }
-        i = j;
+        let at = (i16le(buf, i + 2) as i32, i16le(buf, i + 4) as i32);
+        let end = i + 6 + 2 * (n - 1);
+        f(kind, Points { at, steps: &buf[i + 6..end], first: true });
+        i = end;
     }
+}
+
+/// Visits every segment as (kind, from, to) in metres.
+pub fn for_each_segment(buf: &[u8], mut f: impl FnMut(u8, (i32, i32), (i32, i32))) {
+    for_each_record(buf, |kind, mut pts| {
+        let Some(mut a) = pts.next() else { return };
+        for b in pts {
+            f(kind, a, b);
+            a = b;
+        }
+    });
 }
 
 /// Bytes at the start of `chunk` that are whole, well-formed records.
@@ -150,7 +194,28 @@ fn whole_records(chunk: &[u8]) -> usize {
     i
 }
 
+/// A name on the map.
+#[derive(Clone, Copy)]
+pub struct Label {
+    pub kind: u8,
+    /// Metres from the origin.
+    pub x: i16,
+    pub y: i16,
+    len: u8,
+    name: [u8; LABEL_LEN],
+}
+
+impl Label {
+    pub const EMPTY: Label = Label { kind: 0, x: 0, y: 0, len: 0, name: [0; LABEL_LEN] };
+
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.len as usize]).unwrap_or("")
+    }
+}
+
 pub struct Geo {
+    pub labels: [Label; LABEL_MAX],
+    pub n_labels: usize,
     pub ways: [u8; WAYS_MAX],
     pub ways_len: usize,
     /// Whole route in 8 m units, relative to the same origin.
@@ -159,10 +224,14 @@ pub struct Geo {
 }
 
 impl Geo {
-    pub const EMPTY: Geo = Geo { ways: [0; WAYS_MAX], ways_len: 0, ov: [(0, 0); OV_MAX], ov_len: 0 };
+    pub const EMPTY: Geo = Geo { labels: [Label::EMPTY; LABEL_MAX], n_labels: 0, ways: [0; WAYS_MAX], ways_len: 0, ov: [(0, 0); OV_MAX], ov_len: 0 };
 
     pub fn ways(&self) -> &[u8] {
         &self.ways[..self.ways_len]
+    }
+
+    pub fn labels(&self) -> &[Label] {
+        &self.labels[..self.n_labels]
     }
 
     pub fn overview(&self) -> &[(i16, i16)] {
@@ -172,6 +241,7 @@ impl Geo {
     fn clear(&mut self) {
         self.ways_len = 0;
         self.ov_len = 0;
+        self.n_labels = 0;
     }
 }
 
@@ -299,6 +369,15 @@ impl Store {
                 }
                 false
             }
+            Host::Name { kind, x, y, text: t } => {
+                if self.stage.n_labels < LABEL_MAX {
+                    let mut l = Label { kind, x, y, len: 0, name: [0; LABEL_LEN] };
+                    l.len = text(&mut l.name, t);
+                    self.stage.labels[self.stage.n_labels] = l;
+                    self.stage.n_labels += 1;
+                }
+                false
+            }
             Host::End => {
                 core::mem::swap(&mut self.live, &mut self.stage);
                 self.map_seq = self.map_seq.wrapping_add(1);
@@ -421,7 +500,7 @@ mod tests {
     fn too_many_ways_are_dropped_whole() {
         let mut s = Store::new();
         let w = way(WAY_MINOR, (0, 0), &[(1, 1); 100]);
-        for _ in 0..40 {
+        for _ in 0..90 {
             s.apply(&parse(&msg(b'r', &w)).unwrap());
         }
         s.apply(&parse(b"e").unwrap());
@@ -501,6 +580,25 @@ mod tests {
         s.apply(&parse(&msg(b'l', &v)).unwrap());
         s.apply(&parse(&msg(b'a', &[ST_RESULTS, 0])).unwrap());
         assert_eq!((s.state, s.n_places, s.places[0].mins, s.places[0].dist), (ST_RESULTS, 1, 0, 35));
+    }
+
+    #[test]
+    fn names_arrive_with_their_map_set() {
+        let mut s = Store::new();
+        s.apply(&parse(b"m").unwrap());
+        let mut v = vec![LABEL_PARK];
+        v.extend((-30i16).to_le_bytes());
+        v.extend(70i16.to_le_bytes());
+        v.extend(b"Elm Park");
+        s.apply(&parse(&msg(b'w', &v)).unwrap());
+        assert!(s.live.labels().is_empty());
+        s.apply(&parse(b"e").unwrap());
+        let l = s.live.labels()[0];
+        assert_eq!((l.kind, l.x, l.y, l.name()), (LABEL_PARK, -30, 70, "Elm Park"));
+        // the next set starts with no names
+        s.apply(&parse(b"m").unwrap());
+        s.apply(&parse(b"e").unwrap());
+        assert!(s.live.labels().is_empty());
     }
 
     #[test]

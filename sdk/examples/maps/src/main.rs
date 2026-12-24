@@ -248,6 +248,8 @@ mod device {
                 Scr::Follow => {
                     let sc = Scene { view: self.view_follow(), geo: &st.live, overview: false, route: true, lite: self.lite, passed: geo::route_passed(st.live.ways(), self.glide.x >> 8, self.glide.y >> 8), dest: st.live.overview().last().map(|p| (p.0 as i32 * 8, p.1 as i32 * 8)), me: st.have_pos.then_some((((PUCK.0 + self.pan.0) * 16, (PUCK.1 + self.pan.1) * 16), 0)) };
                     ui::map(api, &sc);
+                    let puck = (PUCK.0 + self.pan.0 - 24, PUCK.1 + self.pan.1 - 24, 48, 48);
+                    ui::map_names(api, &sc, 380, &[ui::CHIP, ui::NAV_BTN, (118, 388, 230, 50), puck]);
                     ui::follow_overlay(api, st, self.pan != (0, 0));
                 }
                 Scr::Over => {
@@ -255,6 +257,8 @@ mod device {
                     let at = v.at16(self.glide.x >> 4, self.glide.y >> 4);
                     let sc = Scene { view: v, geo: &st.live, overview: true, route: true, lite: self.lite, passed: geo::overview_passed(st.live.overview(), self.glide.x >> 8, self.glide.y >> 8), dest: st.live.overview().last().map(|p| (p.0 as i32 * 8, p.1 as i32 * 8)), me: st.have_pos.then_some((at, (self.glide.h + 8) >> 4)) };
                     ui::map(api, &sc);
+                    let you = ((at.0 >> 4) - 20, (at.1 >> 4) - 20, 40, 40);
+                    ui::map_names(api, &sc, 368, &[(133, 72, 200, 44), ui::NAV_BTN, (381, 141, 38, 38), (103, 378, 260, 58), you]);
                     ui::overview_overlay(api, st);
                 }
             }

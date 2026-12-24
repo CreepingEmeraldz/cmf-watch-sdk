@@ -2,16 +2,20 @@
 //! framebuffer is 434 KB, far more than an app may hold, so the screen is built in bands and blitted one by one.
 //! Fixed point only (the watch has no FPU); world units are metres, screen units 1/16 px.
 
-use crate::proto::{self, Geo, WAY_MAJOR, WAY_MINOR, WAY_ROUTE};
+use crate::proto::{self, AREA_PARK, AREA_WATER, Geo, Label, WAY_CREEK, WAY_MAJOR, WAY_MINOR, WAY_PATH, WAY_ROUTE};
 use cmf_wp2_ui::color::Rgb;
 use cmf_wp2_ui::motion::{Q14, cos, isqrt, sin};
 
 pub const W: i32 = 466;
 pub const BAND_H: i32 = 16;
 
-pub const GROUND: Rgb = Rgb(11, 13, 16);
-pub const MINOR: Rgb = Rgb(38, 43, 50);
-pub const MAJOR: Rgb = Rgb(57, 64, 74);
+pub const GROUND: Rgb = Rgb(6, 8, 10);
+pub const PARK: Rgb = Rgb(17, 42, 28);
+pub const WATER: Rgb = Rgb(14, 40, 68);
+pub const CREEK: Rgb = Rgb(30, 74, 118);
+pub const PATH: Rgb = Rgb(52, 50, 42);
+pub const MINOR: Rgb = Rgb(50, 55, 64);
+pub const MAJOR: Rgb = Rgb(88, 95, 108);
 pub const ROUTE: Rgb = Rgb(94, 234, 212);
 /// The part of the route you have already driven.
 /// The place you are going to.
@@ -107,6 +111,9 @@ fn mix(b: u16, a: u16, t: i32) -> u16 {
     ((r << 11) | (g << 5) | bl) as u16
 }
 
+/// Most points an outline has.
+pub const AREA_POINTS: usize = 64;
+
 /// A band of the picture: `rows` rows from screen row `y0`.
 pub struct Band<'a> {
     pub px: &'a mut [u16],
@@ -154,6 +161,36 @@ impl Band<'_> {
                 if t > 0 {
                     let i = row + x as usize;
                     self.px[i] = mix(self.px[i], c, t.min(16));
+                }
+            }
+        }
+    }
+
+    /// Fills the closed outline through `p` (1/16 px), even-odd, a row at a time.
+    pub fn poly(&mut self, p: &[(i32, i32)], c: Rgb) {
+        if p.len() < 3 {
+            return;
+        }
+        let lo = p.iter().map(|q| q.1).min().unwrap_or(0) >> 4;
+        let hi = p.iter().map(|q| q.1).max().unwrap_or(0) >> 4;
+        let c = c.rgb565();
+        for y in lo.max(self.y0)..=hi.min(self.y0 + self.rows - 1) {
+            let mid = y * 16 + 8;
+            let mut xs = [0i32; AREA_POINTS];
+            let mut n = 0;
+            for i in 0..p.len() {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                if (a.1 <= mid) != (b.1 <= mid) && n < xs.len() {
+                    xs[n] = a.0 + ((b.0 - a.0) as i64 * (mid - a.1) as i64 / (b.1 - a.1) as i64) as i32;
+                    n += 1;
+                }
+            }
+            xs[..n].sort_unstable();
+            let row = ((y - self.y0) * W) as usize;
+            for s in xs[..n].chunks_exact(2) {
+                let (from, to) = (((s[0] + 7) >> 4).clamp(0, W), ((s[1] + 7) >> 4).clamp(0, W));
+                if to > from {
+                    self.px[row + from as usize..row + to as usize].fill(c);
                 }
             }
         }
@@ -228,8 +265,23 @@ pub fn render(band: &mut Band, sc: &Scene) {
     let v = &sc.view;
     let (minor, major, casing, route) = widths(v.scale);
     let ways = sc.geo.ways();
-    for (want, hw, col) in [(WAY_MINOR, minor, MINOR), (WAY_MAJOR, major, MAJOR)] {
-        if sc.lite && want == WAY_MINOR {
+    for (want, col) in [(AREA_PARK, PARK), (AREA_WATER, WATER)] {
+        proto::for_each_record(ways, |k, pts| {
+            if k != want {
+                return;
+            }
+            let mut p = [(0, 0); AREA_POINTS];
+            let mut n = 0;
+            for (q, m) in p.iter_mut().zip(pts) {
+                *q = v.at(m.0, m.1);
+                n += 1;
+            }
+            band.poly(&p[..n], col);
+        });
+    }
+    let thin = (minor * 2 / 3).max(10);
+    for (want, hw, col) in [(WAY_CREEK, minor, CREEK), (WAY_PATH, thin, PATH), (WAY_MINOR, minor, MINOR), (WAY_MAJOR, major, MAJOR)] {
+        if sc.lite && matches!(want, WAY_MINOR | WAY_PATH) {
             continue;
         }
         proto::for_each_segment(ways, |k, a, b| {
@@ -344,6 +396,39 @@ pub fn overview_passed(pts: &[(i16, i16)], x: i32, y: i32) -> (usize, i32) {
     (at, frac)
 }
 
+/// Most names on the screen at once.
+pub const SHOWN_MAX: usize = 5;
+
+/// A screen rectangle: x, y, width, height.
+pub type Rect = (i32, i32, i32, i32);
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.0 < b.0 + b.2 && b.0 < a.0 + a.2 && a.1 < b.1 + b.3 && b.1 < a.1 + a.3
+}
+
+/// Which names to draw and where their chips go: in the order they came, only those wholly on the round screen and
+/// clear of what is already there (`avoid`) and of each other. `width` measures a name in px.
+pub fn place_labels(view: &View, labels: &[Label], avoid: &[Rect], width: impl Fn(&str) -> i32) -> ([(usize, Rect); SHOWN_MAX], usize) {
+    let mut out = [(0usize, (0, 0, 0, 0)); SHOWN_MAX];
+    let mut n = 0;
+    for (i, l) in labels.iter().enumerate() {
+        if n == SHOWN_MAX {
+            break;
+        }
+        let (x, y) = view.px(l.x as i32, l.y as i32);
+        let (w, h) = (width(l.name()) + 16, 24);
+        let r = (x - w / 2, y - h / 2, w, h);
+        let on_screen = [(r.0, r.1), (r.0 + w, r.1), (r.0, r.1 + h), (r.0 + w, r.1 + h)]
+            .iter()
+            .all(|&(cx, cy)| (cx - 233) * (cx - 233) + (cy - 233) * (cy - 233) <= 222 * 222);
+        if on_screen && !avoid.iter().any(|&a| overlap(a, r)) && !out[..n].iter().any(|&(_, a)| overlap(a, r)) {
+            out[n] = (i, r);
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,6 +501,37 @@ mod tests {
             let part = whole(y0, 16);
             assert_eq!(&full[(y0 * W) as usize..((y0 + 16) * W) as usize], &part[..], "band at {y0}");
         }
+    }
+
+    #[test]
+    fn an_outline_is_filled_inside_only() {
+        let mut buf = vec![0u16; (W * BAND_H) as usize];
+        let mut b = Band { px: &mut buf, y0: 0, rows: BAND_H };
+        b.fill(GROUND);
+        // a square that runs off the left of the screen
+        b.poly(&[(-100, 2 * 16), (50 * 16, 2 * 16), (50 * 16, 12 * 16), (-100, 12 * 16)], PARK);
+        let at = |x: i32, y: i32| buf[(y * W + x) as usize];
+        assert_eq!((at(0, 2), at(49, 11)), (PARK.rgb565(), PARK.rgb565()));
+        assert_eq!((at(50, 5), at(10, 1), at(10, 12)), (GROUND.rgb565(), GROUND.rgb565(), GROUND.rgb565()));
+    }
+
+    #[test]
+    fn names_that_clash_or_leave_the_screen_are_left_out() {
+        let v = View::new(233, 233, 0, 0, 0, 256);
+        let at = |x: i16, y: i16| {
+            let mut s = proto::Store::new();
+            let mut m = vec![b'w', 0];
+            m.extend(x.to_le_bytes());
+            m.extend(y.to_le_bytes());
+            m.extend(b"Elm Street");
+            s.apply(&proto::parse(&m).unwrap());
+            s.apply(&proto::parse(b"e").unwrap());
+            s.live.labels()[0]
+        };
+        let labels = [at(0, 100), at(10, 105), at(0, -100), at(220, 0), at(0, 0)];
+        let puck = (213, 213, 40, 40);
+        let (got, n) = place_labels(&v, &labels, &[puck], |_| 90);
+        assert_eq!(got[..n].iter().map(|g| g.0).collect::<Vec<_>>(), vec![0, 2]);
     }
 
     #[test]
